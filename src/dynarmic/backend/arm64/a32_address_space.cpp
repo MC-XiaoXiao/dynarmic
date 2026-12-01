@@ -363,7 +363,8 @@ A32AddressSpace::RetiredCodeStats A32AddressSpace::RecycleCodeSegment() {
         const auto contains = [&](CodePtr address) {
             return address >= segment.begin && address < segment.end;
         };
-        for (const auto& [body, location] : code_indexes[victim].reverse_block_entries) {
+        for (const auto& [location, info] : code_indexes[victim].blocks) {
+            const auto body = info.entry_point;
             const auto entry = entries.find(location);
             const auto current = entry == entries.end() ? Get(location) : entry->second.body;
             if (Get(location) && current == body)
@@ -790,7 +791,7 @@ A32::NativeCodeSlab::CodeRangeSnapshot A32AddressSpace::GetCodeRanges(size_t max
     result.storage_generation = code_storage_generation;
     result.total_ranges = entries.size() + 1;
     for (const auto& index : code_indexes) {
-        result.total_ranges += index.block_infos.size();
+        result.total_ranges += index.blocks.size();
         for (const auto& chunk : index.cold_owners)
             result.total_ranges += chunk.size();
     }
@@ -800,17 +801,14 @@ A32::NativeCodeSlab::CodeRangeSnapshot A32AddressSpace::GetCodeRanges(size_t max
     result.ranges.push_back({0, reinterpret_cast<std::uintptr_t>(mem.ptr()),
         static_cast<size_t>(prelude_info.end_of_prelude), A32::NativeCodeSlab::CodeRangeKind::Runtime});
     for (const auto& index : code_indexes) {
-        auto descriptor = index.reverse_block_entries.begin();
-        for (const auto& [entrypoint, info] : index.block_infos) {
+        for (const auto& [location, info] : index.blocks) {
             if (result.ranges.size() == maximum_ranges)
                 break;
-            ASSERT(descriptor != index.reverse_block_entries.end() && descriptor->first == entrypoint);
-            result.ranges.push_back({descriptor->second.Value(), reinterpret_cast<std::uintptr_t>(entrypoint),
+            result.ranges.push_back({location.Value(), reinterpret_cast<std::uintptr_t>(info.entry_point),
                 info.cold_offset ? info.hot_size : info.size});
             if (info.cold_offset && result.ranges.size() != maximum_ranges)
-                result.ranges.push_back({descriptor->second.Value(),
+                result.ranges.push_back({location.Value(),
                     reinterpret_cast<std::uintptr_t>(info.CodeAddress(info.hot_size)), info.size - info.hot_size});
-            ++descriptor;
         }
     }
     for (const auto& [location, entry] : entries) {

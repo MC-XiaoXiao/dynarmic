@@ -57,17 +57,17 @@ const AddressSpace::CodeIndex* AddressSpace::FindCodeIndex(CodePtr address) cons
 }
 
 std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
-    const auto entry = ReverseGetEntryPoint(host_pc);
-    const auto* index = FindCodeIndex(entry);
-    if (index) {
-        const auto it = index->reverse_block_entries.find(entry);
-        if (it != index->reverse_block_entries.end())
-            return it->second;
-    }
+    if (const auto* block = ReverseGetBlock(host_pc))
+        return block->location;
     return std::nullopt;
 }
 
 CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
+    const auto* block = ReverseGetBlock(host_pc);
+    return block ? block->info.entry_point : nullptr;
+}
+
+const AddressSpace::CodeIndex::Block* AddressSpace::ReverseGetBlock(CodePtr host_pc) const {
     const auto* index = FindCodeIndex(host_pc);
     if (index) {
         if (!code_segments.empty()) {
@@ -80,15 +80,16 @@ CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
                 const auto found = std::lower_bound(owners.begin(), owners.end(), within,
                     [](const auto& owner, u32 value) { return owner.offset > value; });
                 if (found != owners.end()) {
-                    const auto block = index->block_infos.begin() + found->block_index;
-                    if (within - found->offset < block->second.size - block->second.hot_size)
-                        return block->first;
+                    const auto& block = index->blocks[found->block_index];
+                    if (within - found->offset < block.info.size - block.info.hot_size)
+                        return &block;
                 }
             }
         }
-        auto it = index->reverse_block_entries.upper_bound(host_pc);
-        if (it != index->reverse_block_entries.begin())
-            return std::prev(it)->first;
+        const auto it = std::upper_bound(index->blocks.begin(), index->blocks.end(), host_pc,
+            [](CodePtr address, const auto& block) { return std::less<CodePtr>{}(address, block.info.entry_point); });
+        if (it != index->blocks.begin())
+            return &*std::prev(it);
     }
     return nullptr;
 }
@@ -290,28 +291,25 @@ const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor locati
                                                   std::span<const Relocation> fixed_relocations) {
     block_entries.insert_or_assign(location, PublishEntry(location, block_info.entry_point));
     auto& index = code_indexes[current_segment];
-    auto& reverse_block_entries = index.reverse_block_entries;
-    auto& block_infos = index.block_infos;
-    ASSERT(reverse_block_entries.empty() ||
-           std::less<CodePtr>{}(reverse_block_entries.rbegin()->first, block_info.entry_point));
-    reverse_block_entries.emplace_hint(reverse_block_entries.end(),
-                                      block_info.entry_point, location);
+    auto& blocks = index.blocks;
+    ASSERT(blocks.empty() ||
+           std::less<CodePtr>{}(blocks.back().info.entry_point, block_info.entry_point));
     Link(block_info, fixed_relocations.empty() ? std::span<const Relocation>{block_info.relocations} : fixed_relocations);
     // Prelude callback targets are fixed after initial linking. Retain only
     // block links and fastmem sites, which are needed for later patching.
     RecycleEmissionRelocations(block_info.relocations);
     // The cache owns relocation metadata. Move it once instead of copying
     // its per-block containers into the index and back to the dispatcher.
-    // Native addresses increase here, as in the reverse index above.
-    const auto block_iter = block_infos.try_emplace(block_infos.end(), block_info.entry_point, std::move(block_info));
-    const EmittedBlockInfo& cached_info = block_iter->second;
+    // Appending keeps cold-owner ordinals stable across vector growth.
+    blocks.push_back({location, std::move(block_info)});
+    const EmittedBlockInfo& cached_info = blocks.back().info;
     if (cached_info.cold_offset) {
         const auto offset = static_cast<size_t>(cached_info.CodeAddress(cached_info.hot_size) -
                                               code_segments[current_segment].begin);
         const auto chunk = offset / ColdCodeLayout::chunk_bytes;
         index.cold_owners.resize(std::max(index.cold_owners.size(), chunk + 1));
         index.cold_owners[chunk].push_back({static_cast<u32>(offset % ColdCodeLayout::chunk_bytes),
-            static_cast<u32>(block_infos.size() - 1)});
+            static_cast<u32>(blocks.size() - 1)});
     }
 
     if (!defer_block_linking)
@@ -346,10 +344,68 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
     using namespace oaknut;
     using namespace oaknut::util;
 
+    // All prelude relocations have the same encoding apart from B versus BL.
+    // Resolve their destinations through one immutable table instead of a
+    // separate encoder branch for every callback on each template import.
+    static constexpr auto prelude_targets = [] {
+        std::array<void* PreludeInfo::*, static_cast<size_t>(LinkTarget::BlockConditionalBranch)> targets{};
+        targets[static_cast<size_t>(LinkTarget::ReturnToDispatcher)] = &PreludeInfo::return_to_dispatcher;
+        targets[static_cast<size_t>(LinkTarget::ReturnFromRunCode)] = &PreludeInfo::return_from_run_code;
+        targets[static_cast<size_t>(LinkTarget::ReadMemory8)] = &PreludeInfo::read_memory_8;
+        targets[static_cast<size_t>(LinkTarget::ReadMemory16)] = &PreludeInfo::read_memory_16;
+        targets[static_cast<size_t>(LinkTarget::ReadMemory32)] = &PreludeInfo::read_memory_32;
+        targets[static_cast<size_t>(LinkTarget::ReadMemory64)] = &PreludeInfo::read_memory_64;
+        targets[static_cast<size_t>(LinkTarget::ReadMemory128)] = &PreludeInfo::read_memory_128;
+        targets[static_cast<size_t>(LinkTarget::WrappedReadMemory8)] = &PreludeInfo::wrapped_read_memory_8;
+        targets[static_cast<size_t>(LinkTarget::WrappedReadMemory16)] = &PreludeInfo::wrapped_read_memory_16;
+        targets[static_cast<size_t>(LinkTarget::WrappedReadMemory32)] = &PreludeInfo::wrapped_read_memory_32;
+        targets[static_cast<size_t>(LinkTarget::WrappedReadMemory64)] = &PreludeInfo::wrapped_read_memory_64;
+        targets[static_cast<size_t>(LinkTarget::WrappedReadMemory128)] = &PreludeInfo::wrapped_read_memory_128;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveReadMemory8)] = &PreludeInfo::exclusive_read_memory_8;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveReadMemory16)] = &PreludeInfo::exclusive_read_memory_16;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveReadMemory32)] = &PreludeInfo::exclusive_read_memory_32;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveReadMemory64)] = &PreludeInfo::exclusive_read_memory_64;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveReadMemory128)] = &PreludeInfo::exclusive_read_memory_128;
+        targets[static_cast<size_t>(LinkTarget::WriteMemory8)] = &PreludeInfo::write_memory_8;
+        targets[static_cast<size_t>(LinkTarget::WriteMemory16)] = &PreludeInfo::write_memory_16;
+        targets[static_cast<size_t>(LinkTarget::WriteMemory32)] = &PreludeInfo::write_memory_32;
+        targets[static_cast<size_t>(LinkTarget::WriteMemory64)] = &PreludeInfo::write_memory_64;
+        targets[static_cast<size_t>(LinkTarget::WriteMemory128)] = &PreludeInfo::write_memory_128;
+        targets[static_cast<size_t>(LinkTarget::SwapMemory8)] = &PreludeInfo::swap_memory_8;
+        targets[static_cast<size_t>(LinkTarget::SwapMemory32)] = &PreludeInfo::swap_memory_32;
+        targets[static_cast<size_t>(LinkTarget::WrappedWriteMemory8)] = &PreludeInfo::wrapped_write_memory_8;
+        targets[static_cast<size_t>(LinkTarget::WrappedWriteMemory16)] = &PreludeInfo::wrapped_write_memory_16;
+        targets[static_cast<size_t>(LinkTarget::WrappedWriteMemory32)] = &PreludeInfo::wrapped_write_memory_32;
+        targets[static_cast<size_t>(LinkTarget::WrappedWriteMemory64)] = &PreludeInfo::wrapped_write_memory_64;
+        targets[static_cast<size_t>(LinkTarget::WrappedWriteMemory128)] = &PreludeInfo::wrapped_write_memory_128;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveWriteMemory8)] = &PreludeInfo::exclusive_write_memory_8;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveWriteMemory16)] = &PreludeInfo::exclusive_write_memory_16;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveWriteMemory32)] = &PreludeInfo::exclusive_write_memory_32;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveWriteMemory64)] = &PreludeInfo::exclusive_write_memory_64;
+        targets[static_cast<size_t>(LinkTarget::ExclusiveWriteMemory128)] = &PreludeInfo::exclusive_write_memory_128;
+        targets[static_cast<size_t>(LinkTarget::CallSVC)] = &PreludeInfo::call_svc;
+        targets[static_cast<size_t>(LinkTarget::ExceptionRaised)] = &PreludeInfo::exception_raised;
+        targets[static_cast<size_t>(LinkTarget::InstructionSynchronizationBarrierRaised)] = &PreludeInfo::isb_raised;
+        targets[static_cast<size_t>(LinkTarget::InstructionCacheOperationRaised)] = &PreludeInfo::ic_raised;
+        targets[static_cast<size_t>(LinkTarget::DataCacheOperationRaised)] = &PreludeInfo::dc_raised;
+        targets[static_cast<size_t>(LinkTarget::GetCNTPCT)] = &PreludeInfo::get_cntpct;
+        targets[static_cast<size_t>(LinkTarget::AddTicks)] = &PreludeInfo::add_ticks;
+        targets[static_cast<size_t>(LinkTarget::GetTicksRemaining)] = &PreludeInfo::get_ticks_remaining;
+        return targets;
+    }();
+    static_assert(std::all_of(prelude_targets.begin(), prelude_targets.end(), [](auto member) { return member != nullptr; }));
+    CodeGenerator c{mem.ptr(), mem.ptr()};
     for (auto [ptr_offset, target, block_offset] : fixed_relocations) {
-        CodeGenerator c{mem.ptr(), mem.ptr()};
         c.set_xptr(reinterpret_cast<u32*>(block_info.CodeAddress(ptr_offset)));
-
+        const auto target_index = static_cast<size_t>(target);
+        if (target_index < prelude_targets.size()) {
+            const auto destination = prelude_info.*prelude_targets[target_index];
+            if (target_index <= static_cast<size_t>(LinkTarget::ReturnFromRunCode))
+                c.B(destination);
+            else
+                c.BL(destination);
+            continue;
+        }
         switch (target) {
         case LinkTarget::BlockConditionalBranch: {
             const auto displacement = block_info.CodeAddress(block_offset) - block_info.CodeAddress(ptr_offset);
@@ -359,132 +415,6 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
         }
         case LinkTarget::BlockBranch:
             c.B(static_cast<const void*>(block_info.CodeAddress(block_offset)));
-            break;
-        case LinkTarget::ReturnToDispatcher:
-            c.B(prelude_info.return_to_dispatcher);
-            break;
-        case LinkTarget::ReturnFromRunCode:
-            c.B(prelude_info.return_from_run_code);
-            break;
-        case LinkTarget::ReadMemory8:
-            c.BL(prelude_info.read_memory_8);
-            break;
-        case LinkTarget::ReadMemory16:
-            c.BL(prelude_info.read_memory_16);
-            break;
-        case LinkTarget::ReadMemory32:
-            c.BL(prelude_info.read_memory_32);
-            break;
-        case LinkTarget::ReadMemory64:
-            c.BL(prelude_info.read_memory_64);
-            break;
-        case LinkTarget::ReadMemory128:
-            c.BL(prelude_info.read_memory_128);
-            break;
-        case LinkTarget::WrappedReadMemory8:
-            c.BL(prelude_info.wrapped_read_memory_8);
-            break;
-        case LinkTarget::WrappedReadMemory16:
-            c.BL(prelude_info.wrapped_read_memory_16);
-            break;
-        case LinkTarget::WrappedReadMemory32:
-            c.BL(prelude_info.wrapped_read_memory_32);
-            break;
-        case LinkTarget::WrappedReadMemory64:
-            c.BL(prelude_info.wrapped_read_memory_64);
-            break;
-        case LinkTarget::WrappedReadMemory128:
-            c.BL(prelude_info.wrapped_read_memory_128);
-            break;
-        case LinkTarget::ExclusiveReadMemory8:
-            c.BL(prelude_info.exclusive_read_memory_8);
-            break;
-        case LinkTarget::ExclusiveReadMemory16:
-            c.BL(prelude_info.exclusive_read_memory_16);
-            break;
-        case LinkTarget::ExclusiveReadMemory32:
-            c.BL(prelude_info.exclusive_read_memory_32);
-            break;
-        case LinkTarget::ExclusiveReadMemory64:
-            c.BL(prelude_info.exclusive_read_memory_64);
-            break;
-        case LinkTarget::ExclusiveReadMemory128:
-            c.BL(prelude_info.exclusive_read_memory_128);
-            break;
-        case LinkTarget::WriteMemory8:
-            c.BL(prelude_info.write_memory_8);
-            break;
-        case LinkTarget::WriteMemory16:
-            c.BL(prelude_info.write_memory_16);
-            break;
-        case LinkTarget::WriteMemory32:
-            c.BL(prelude_info.write_memory_32);
-            break;
-        case LinkTarget::WriteMemory64:
-            c.BL(prelude_info.write_memory_64);
-            break;
-        case LinkTarget::WriteMemory128:
-            c.BL(prelude_info.write_memory_128);
-            break;
-        case LinkTarget::SwapMemory8:
-            c.BL(prelude_info.swap_memory_8);
-            break;
-        case LinkTarget::SwapMemory32:
-            c.BL(prelude_info.swap_memory_32);
-            break;
-        case LinkTarget::WrappedWriteMemory8:
-            c.BL(prelude_info.wrapped_write_memory_8);
-            break;
-        case LinkTarget::WrappedWriteMemory16:
-            c.BL(prelude_info.wrapped_write_memory_16);
-            break;
-        case LinkTarget::WrappedWriteMemory32:
-            c.BL(prelude_info.wrapped_write_memory_32);
-            break;
-        case LinkTarget::WrappedWriteMemory64:
-            c.BL(prelude_info.wrapped_write_memory_64);
-            break;
-        case LinkTarget::WrappedWriteMemory128:
-            c.BL(prelude_info.wrapped_write_memory_128);
-            break;
-        case LinkTarget::ExclusiveWriteMemory8:
-            c.BL(prelude_info.exclusive_write_memory_8);
-            break;
-        case LinkTarget::ExclusiveWriteMemory16:
-            c.BL(prelude_info.exclusive_write_memory_16);
-            break;
-        case LinkTarget::ExclusiveWriteMemory32:
-            c.BL(prelude_info.exclusive_write_memory_32);
-            break;
-        case LinkTarget::ExclusiveWriteMemory64:
-            c.BL(prelude_info.exclusive_write_memory_64);
-            break;
-        case LinkTarget::ExclusiveWriteMemory128:
-            c.BL(prelude_info.exclusive_write_memory_128);
-            break;
-        case LinkTarget::CallSVC:
-            c.BL(prelude_info.call_svc);
-            break;
-        case LinkTarget::ExceptionRaised:
-            c.BL(prelude_info.exception_raised);
-            break;
-        case LinkTarget::InstructionSynchronizationBarrierRaised:
-            c.BL(prelude_info.isb_raised);
-            break;
-        case LinkTarget::InstructionCacheOperationRaised:
-            c.BL(prelude_info.ic_raised);
-            break;
-        case LinkTarget::DataCacheOperationRaised:
-            c.BL(prelude_info.dc_raised);
-            break;
-        case LinkTarget::GetCNTPCT:
-            c.BL(prelude_info.get_cntpct);
-            break;
-        case LinkTarget::AddTicks:
-            c.BL(prelude_info.add_ticks);
-            break;
-        case LinkTarget::GetTicksRemaining:
-            c.BL(prelude_info.get_ticks_remaining);
             break;
         default:
             ASSERT_FALSE("Invalid relocation target");
@@ -604,19 +534,14 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
     {
         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
 
-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
-        if (!entry_point) {
+        const auto* block = ReverseGetBlock(host_ptr);
+        if (!block) {
             goto fail;
         }
 
-        const auto& block_infos = FindCodeIndex(entry_point)->block_infos;
-        const auto block_info = block_infos.find(entry_point);
-        if (block_info == block_infos.end()) {
-            goto fail;
-        }
-
-        const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
-        if (patch_entry == block_info->second.fastmem_patch_info.end()) {
+        const auto& info = block->info;
+        const auto patch_entry = info.fastmem_patch_info.find(host_ptr - info.entry_point);
+        if (patch_entry == info.fastmem_patch_info.end()) {
             goto fail;
         }
 

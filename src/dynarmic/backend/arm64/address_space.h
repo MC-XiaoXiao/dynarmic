@@ -12,6 +12,7 @@
 
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
+#include <boost/container/vector.hpp>
 #include <mcl/hash/xmrx.hpp>
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
@@ -114,8 +115,14 @@ protected:
     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
     struct CodeIndex {
-        boost::container::flat_map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
-        boost::container::flat_map<CodePtr, EmittedBlockInfo> block_infos;
+        struct Block {
+            IR::LocationDescriptor location;
+            EmittedBlockInfo info;
+        };
+        // Host entries are published in increasing order within each segment.
+        // The info already owns its entry address, so one append-only sequence
+        // serves reverse lookup, cold ownership and relocation lifetime.
+        boost::container::vector<Block> blocks;
         struct ColdOwner {
             u32 offset;
             u32 block_index;
@@ -127,6 +134,7 @@ protected:
     // Retirement releases only that segment's packed metadata.
     std::vector<CodeIndex> code_indexes{1};
     const CodeIndex* FindCodeIndex(CodePtr address) const;
+    const CodeIndex::Block* ReverseGetBlock(CodePtr host_pc) const;
     static constexpr u32 invalid_block_reference = ~u32{};
     struct BlockReference {
         CodePtr entry_point;
@@ -138,7 +146,7 @@ protected:
             return mcl::hash::xmrx(descriptor.Value());
         }
     };
-    // Relocation buffers are immutable and owned by block_infos (or its shared
+    // Relocation buffers are immutable and owned by code_indexes (or its shared
     // templates) until ClearCache, including sources invalidated in between.
     // Each reference covers at least one instruction in the code cache, so
     // the 128 MiB maximum leaves room for all slots in a 32-bit index. Keep
