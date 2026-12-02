@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <boost/container/flat_map.hpp>
+#include <boost/container/small_vector.hpp>
 #include <mcl/stdint.hpp>
 
 #include "dynarmic/backend/arm64/fastmem.h"
@@ -88,7 +89,7 @@ enum class LinkTarget {
 };
 
 struct Relocation {
-    std::ptrdiff_t code_offset;
+    u32 code_offset;
     LinkTarget target;
     u32 block_offset{};
 };
@@ -99,7 +100,7 @@ enum class BlockRelocationType {
 };
 
 struct BlockRelocation {
-    std::ptrdiff_t code_offset;
+    u32 code_offset;
     BlockRelocationType type;
 };
 
@@ -115,7 +116,7 @@ struct EmittedBlockInfo {
     std::vector<Relocation> relocations;
     // Each block has few link targets and fastmem sites. Flat maps avoid
     // embedding two hash-table control structures in every cached block.
-    boost::container::flat_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+    boost::container::flat_map<IR::LocationDescriptor, boost::container::small_vector<BlockRelocation, 1>> block_relocations;
     using BlockRelocationMap = decltype(block_relocations);
     // Emission builds a local map; imports share immutable metadata while
     // retaining their own independently patched executable bytes.

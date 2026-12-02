@@ -288,7 +288,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
 }
 
 void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget link_target) {
-    ctx.ebi.relocations.emplace_back(Relocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, link_target});
+    ctx.ebi.relocations.emplace_back(Relocation{static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), link_target});
     code.NOP();
     if (link_target != LinkTarget::ReturnToDispatcher && link_target != LinkTarget::ReturnFromRunCode)
         EmitReloadCachedRegisters(code, ctx);
@@ -305,7 +305,7 @@ void BindColdLabel(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::Label&
         const auto target = static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point);
         label.visit_references([&](std::ptrdiff_t source) {
             // Page-table fallback references are CBZ/CBNZ or B.cond (imm19).
-            ctx.ebi.relocations.push_back({source - block_begin,
+            ctx.ebi.relocations.push_back({static_cast<u32>(source - block_begin),
                 LinkTarget::BlockConditionalBranch, target});
         });
     }
@@ -317,13 +317,13 @@ void RecordBlockBranch(oaknut::CodeGenerator& code, EmitContext& ctx,
     if (ctx.conf.shared_native_code && ctx.ebi.hot_size != 0) {
         const auto source = code.xptr<CodePtr>() - ctx.ebi.entry_point;
         const auto block_begin = code.offset() - source;
-        ctx.ebi.relocations.push_back({source, type,
+        ctx.ebi.relocations.push_back({static_cast<u32>(source), type,
             static_cast<u32>(target.offset() - block_begin)});
     }
 }
 
 void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{static_cast<u32>(code.xptr<CodePtr>() - ctx.ebi.entry_point), type});
     switch (type) {
     case BlockRelocationType::Branch:
         code.NOP();

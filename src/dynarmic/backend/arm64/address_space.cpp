@@ -428,7 +428,8 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
         }
     }
 
-    for (const auto& [target_descriptor, list] : block_info.BlockRelocations()) {
+    for (const auto& [target_descriptor, sites] : block_info.BlockRelocations()) {
+        const std::span list{sites.data(), sites.size()};
         auto& head = block_reference_heads.try_emplace(target_descriptor, invalid_block_reference).first.value();
         if (free_block_reference == invalid_block_reference) {
             const auto index = static_cast<u32>(block_references.size());

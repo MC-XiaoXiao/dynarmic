@@ -700,11 +700,11 @@ A32::NativeCodeSlab::BlockDescriptor A32AddressSpace::ImportTemplate(
     // Relocation offsets are immutable; only the emitted instructions change.
     // Retain the map independently of the template and its native words.
     EmittedBlockInfo info{};
-    info.size = native_template->info.size;
-    info.hot_size = native_template->info.hot_size;
-    info.shared_block_relocations = native_template->info.shared_block_relocations;
+    info.size = native_template->CodeSize();
+    info.hot_size = native_template->hot_size;
+    info.shared_block_relocations = native_template->block_relocations;
     PlaceBlock(info, native_template->words.data());
-    const auto& emitted = PublishBlock(native_template->location, std::move(info), native_template->info.relocations);
+    const auto& emitted = PublishBlock(native_template->location, std::move(info), native_template->relocations);
     const A32::LocationDescriptor start{native_template->location};
     const A32::LocationDescriptor end{native_template->end_location};
     block_ranges.AddRange(boost::icl::discrete_interval<u32>::closed(start.PC(), end.PC() - 1), start);

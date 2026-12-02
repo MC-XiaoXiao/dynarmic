@@ -49,24 +49,30 @@ public:
     A32NativeCodeTemplate(const A32::UserConfig& conf, const IR::Block& block,
                          EmittedBlockInfo& emitted)
         : configuration{NativeTemplateConfiguration(conf)}, baseline{conf.fast_compilation}, location{block.Location()},
-          end_location{block.EndLocation()}, info{ShareRelocations(emitted)},
+          end_location{block.EndLocation()}, hot_size{emitted.hot_size},
+          relocations{emitted.relocations}, block_relocations{ShareRelocations(emitted)},
           words{reinterpret_cast<const u32*>(emitted.entry_point),
                 reinterpret_cast<const u32*>(emitted.entry_point + emitted.size)} {
-        // Every external branch/address is still an unlinked placeholder.
-        // The template must not retain a pointer into the producer's mapping.
-        info.entry_point = nullptr;
+        // Own only immutable import inputs, never a producer mapping pointer,
+        // fastmem patches, placement offsets or empty relocation-map objects.
     }
 
     bool IsBaseline() const noexcept override { return baseline; }
     u64 LocationDescriptor() const noexcept override { return location.Value(); }
-    size_t CodeSize() const noexcept override { return info.size; }
+    size_t CodeSize() const noexcept override { return words.size() * sizeof(u32); }
     size_t MemoryFootprint() const noexcept override {
         size_t bytes = sizeof(*this) + words.capacity() * sizeof(u32) +
-            info.relocations.capacity() * sizeof(Relocation) +
-            RelocationMapBytes(info.BlockRelocations()) +
-            (info.shared_block_relocations ? sizeof(EmittedBlockInfo::BlockRelocationMap) : 0);
-        for (const auto& [target, relocations] : info.BlockRelocations())
-            bytes += relocations.capacity() * sizeof(BlockRelocation);
+            relocations.capacity() * sizeof(Relocation);
+        // Preserve the existing accounting: charge retained shared metadata to
+        // every template that references it; an absent map costs nothing.
+        if (block_relocations) {
+            bytes += sizeof(EmittedBlockInfo::BlockRelocationMap) +
+                RelocationMapBytes(*block_relocations);
+            for (const auto& [target, links] : *block_relocations) {
+                if (links.capacity() > links.internal_capacity())
+                    bytes += links.capacity() * sizeof(BlockRelocation);
+            }
+        }
         return bytes;
     }
     bool Compatible(const A32::UserConfig& conf) const {
@@ -88,12 +94,13 @@ public:
     }
 
 private:
-    static const EmittedBlockInfo& ShareRelocations(EmittedBlockInfo& emitted) {
+    static std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap>
+    ShareRelocations(EmittedBlockInfo& emitted) {
         // Emission is complete. Share the immutable offsets with the producer,
         // templates and imports; each cache still patches its own native code.
         if (!emitted.block_relocations.empty())
             emitted.shared_block_relocations = std::make_shared<const EmittedBlockInfo::BlockRelocationMap>(std::move(emitted.block_relocations));
-        return emitted;
+        return emitted.shared_block_relocations;
     }
 
     template<class Map>
@@ -109,7 +116,9 @@ public:
     const bool baseline;
     const IR::LocationDescriptor location;
     const IR::LocationDescriptor end_location;
-    EmittedBlockInfo info;
+    const u32 hot_size;
+    const std::vector<Relocation> relocations;
+    const std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap> block_relocations;
     const std::vector<u32> words;
 };
 
