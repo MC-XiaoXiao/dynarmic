@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -95,14 +96,49 @@ public:
 #elif defined(_WIN32)
         FlushInstructionCache(GetCurrentProcess(), mem, size);
 #else
-        static std::size_t icache_line_size = 0x10000, dcache_line_size = 0x10000;
+        invalidate_range(mem, size, true);
+#endif
+    }
+
+    // Synchronize two parts of one unpublished block before its publication.
+    // Both CTR observations and every DC/IC operation stay in range order.
+    // The second range's DSB also completes the first range's IC maintenance;
+    // the final DSB/ISB completes the entire block before any entry is exposed.
+    void invalidate_pair(std::uint32_t* first, std::size_t first_size,
+                         std::uint32_t* second, std::size_t second_size)
+    {
+#if defined(__APPLE__) || defined(_WIN32)
+        invalidate(first, first_size);
+        invalidate(second, second_size);
+#else
+        invalidate_range(first, first_size, false);
+        invalidate_range(second, second_size, true);
+#endif
+    }
+
+    void invalidate_all()
+    {
+        invalidate(m_memory, m_size);
+    }
+
+private:
+#if !defined(__APPLE__) && !defined(_WIN32)
+    static void invalidate_range(std::uint32_t* mem, std::size_t size, bool finish)
+    {
+        static std::atomic<std::size_t> icache_line_size{0x10000}, dcache_line_size{0x10000};
+        const auto observe_minimum = [](std::atomic<std::size_t>& minimum, std::size_t observed) {
+            auto value = minimum.load(std::memory_order_relaxed);
+            while (observed < value && !minimum.compare_exchange_weak(
+                       value, observed, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+            return std::min(value, observed);
+        };
 
         std::uint64_t ctr;
         __asm__ volatile("mrs %0, ctr_el0"
                          : "=r"(ctr));
 
-        const std::size_t isize = icache_line_size = std::min<std::size_t>(icache_line_size, 4 << ((ctr >> 0) & 0xf));
-        const std::size_t dsize = dcache_line_size = std::min<std::size_t>(dcache_line_size, 4 << ((ctr >> 16) & 0xf));
+        const std::size_t isize = observe_minimum(icache_line_size, std::size_t{4} << ((ctr >> 0) & 0xf));
+        const std::size_t dsize = observe_minimum(dcache_line_size, std::size_t{4} << ((ctr >> 16) & 0xf));
 
         const std::uintptr_t end = (std::uintptr_t)mem + size;
 
@@ -123,17 +159,14 @@ public:
                              : "r"(addr)
                              : "memory");
         }
-        __asm__ volatile("dsb ish\nisb\n"
-                         :
-                         :
-                         : "memory");
+        if (finish) {
+            __asm__ volatile("dsb ish\nisb\n"
+                             :
+                             :
+                             : "memory");
+        }
+    }
 #endif
-    }
-
-    void invalidate_all()
-    {
-        invalidate(m_memory, m_size);
-    }
 
 protected:
     std::uint32_t* m_memory;

@@ -341,10 +341,15 @@ const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor locati
         RelinkForDescriptor(location, published_entry);
 
     const auto hot_size = cached_info.cold_offset ? cached_info.hot_size : cached_info.size;
-    mem.invalidate(reinterpret_cast<u32*>(cached_info.entry_point), hot_size);
-    if (cached_info.cold_offset)
-        mem.invalidate(reinterpret_cast<u32*>(cached_info.CodeAddress(cached_info.hot_size)),
-                       cached_info.size - cached_info.hot_size);
+    if (cached_info.cold_offset) {
+        // Both fragments are new and remain unpublished until the complete
+        // maintenance sequence returns, including tiered entry publication.
+        mem.invalidate_pair(reinterpret_cast<u32*>(cached_info.entry_point), hot_size,
+                            reinterpret_cast<u32*>(cached_info.CodeAddress(cached_info.hot_size)),
+                            cached_info.size - cached_info.hot_size);
+    } else {
+        mem.invalidate(reinterpret_cast<u32*>(cached_info.entry_point), hot_size);
+    }
     FinishEntryPublication(location, cached_info.entry_point);
     if (!code_segments.empty()) {
         cold_code.CommitHot(code.xptr<CodePtr>());
