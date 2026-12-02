@@ -703,8 +703,8 @@ A32::NativeCodeSlab::BlockDescriptor A32AddressSpace::ImportTemplate(
     info.size = native_template->CodeSize();
     info.hot_size = native_template->hot_size;
     info.shared_block_relocations = native_template->block_relocations;
-    PlaceBlock(info, native_template->words.data());
-    const auto& emitted = PublishBlock(native_template->location, std::move(info), native_template->relocations);
+    PlaceBlock(info, native_template->payload.Words().data());
+    const auto& emitted = PublishBlock(native_template->location, std::move(info), native_template->payload.Relocations());
     const A32::LocationDescriptor start{native_template->location};
     const A32::LocationDescriptor end{native_template->end_location};
     block_ranges.AddRange(boost::icl::discrete_interval<u32>::closed(start.PC(), end.PC() - 1), start);

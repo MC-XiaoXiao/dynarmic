@@ -2,7 +2,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
+#include <span>
+#include <type_traits>
 #include <utility>
 #include <tuple>
 #include <vector>
@@ -44,25 +47,56 @@ inline bool NativeTemplateRuntimeIsLinked(const A32::UserConfig& conf) {
             conf.exclusive_monitor_addresses_link && conf.exclusive_monitor_values_link));
 }
 
+// Immutable typed views into one allocation. Both element types have natural
+// alignment 4, so placing words after relocations needs no padding.
+class A32NativeTemplatePayload {
+public:
+    explicit A32NativeTemplatePayload(const EmittedBlockInfo& emitted)
+        : code_bytes{emitted.size}, relocation_count{emitted.relocations.size()},
+          storage{AllocationBytes() ? new std::byte[AllocationBytes()] : nullptr} {
+        static_assert(alignof(Relocation) == alignof(u32));
+        static_assert(sizeof(Relocation) % alignof(u32) == 0);
+        static_assert(std::is_trivially_copyable_v<Relocation> &&
+                      std::is_trivially_destructible_v<Relocation>);
+        if (relocation_count)
+            std::uninitialized_copy_n(emitted.relocations.data(), relocation_count,
+                                      reinterpret_cast<Relocation*>(storage.get()));
+        if (code_bytes)
+            std::memcpy(storage.get() + RelocationBytes(), emitted.entry_point, code_bytes);
+    }
+    size_t CodeSize() const noexcept { return code_bytes; }
+    size_t AllocationBytes() const noexcept { return RelocationBytes() + code_bytes; }
+    std::span<const Relocation> Relocations() const noexcept {
+        return relocation_count ? std::span<const Relocation>{
+            reinterpret_cast<const Relocation*>(storage.get()), relocation_count} : std::span<const Relocation>{};
+    }
+    std::span<const u32> Words() const noexcept {
+        return code_bytes ? std::span<const u32>{
+            reinterpret_cast<const u32*>(storage.get() + RelocationBytes()), code_bytes / sizeof(u32)} : std::span<const u32>{};
+    }
+private:
+    size_t RelocationBytes() const noexcept { return relocation_count * sizeof(Relocation); }
+    const size_t code_bytes;
+    const size_t relocation_count;
+    const std::unique_ptr<std::byte[]> storage;
+};
+
 class A32NativeCodeTemplate final : public A32::NativeCodeTemplate {
 public:
     A32NativeCodeTemplate(const A32::UserConfig& conf, const IR::Block& block,
                          EmittedBlockInfo& emitted)
         : configuration{NativeTemplateConfiguration(conf)}, baseline{conf.fast_compilation}, location{block.Location()},
           end_location{block.EndLocation()}, hot_size{emitted.hot_size},
-          relocations{emitted.relocations}, block_relocations{ShareRelocations(emitted)},
-          words{reinterpret_cast<const u32*>(emitted.entry_point),
-                reinterpret_cast<const u32*>(emitted.entry_point + emitted.size)} {
+          payload{emitted}, block_relocations{ShareRelocations(emitted)} {
         // Own only immutable import inputs, never a producer mapping pointer,
         // fastmem patches, placement offsets or empty relocation-map objects.
     }
 
     bool IsBaseline() const noexcept override { return baseline; }
     u64 LocationDescriptor() const noexcept override { return location.Value(); }
-    size_t CodeSize() const noexcept override { return words.size() * sizeof(u32); }
+    size_t CodeSize() const noexcept override { return payload.CodeSize(); }
     size_t MemoryFootprint() const noexcept override {
-        size_t bytes = sizeof(*this) + words.capacity() * sizeof(u32) +
-            relocations.capacity() * sizeof(Relocation);
+        size_t bytes = sizeof(*this) + payload.AllocationBytes();
         // Preserve the existing accounting: charge retained shared metadata to
         // every template that references it; an absent map costs nothing.
         if (block_relocations) {
@@ -117,9 +151,8 @@ public:
     const IR::LocationDescriptor location;
     const IR::LocationDescriptor end_location;
     const u32 hot_size;
-    const std::vector<Relocation> relocations;
+    const A32NativeTemplatePayload payload;
     const std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap> block_relocations;
-    const std::vector<u32> words;
 };
 
 }  // namespace Dynarmic::Backend::Arm64
