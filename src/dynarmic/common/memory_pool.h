@@ -20,10 +20,10 @@ public:
     ~Pool();
 
     Pool(const Pool&) = delete;
-    Pool(Pool&&) = delete;
+    Pool(Pool&& other) noexcept;
 
     Pool& operator=(const Pool&) = delete;
-    Pool& operator=(Pool&&) = delete;
+    Pool& operator=(Pool&& other) noexcept;
 
     /// Returns a pointer to an `object_size`-bytes block of memory.
     void* Alloc();

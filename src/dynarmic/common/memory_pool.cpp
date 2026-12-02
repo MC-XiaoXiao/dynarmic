@@ -6,6 +6,7 @@
 #include "dynarmic/common/memory_pool.h"
 
 #include <cstdlib>
+#include <utility>
 
 namespace Dynarmic::Common {
 
@@ -20,6 +21,23 @@ Pool::~Pool() {
     for (char* slab : slabs) {
         std::free(slab);
     }
+}
+
+Pool::Pool(Pool&& other) noexcept
+        : object_size{other.object_size}, slab_size{other.slab_size},
+          current_slab{std::exchange(other.current_slab, nullptr)},
+          current_ptr{std::exchange(other.current_ptr, nullptr)},
+          remaining{std::exchange(other.remaining, 0)}, slabs{std::move(other.slabs)} {}
+
+Pool& Pool::operator=(Pool&& other) noexcept {
+    using std::swap;
+    swap(object_size, other.object_size);
+    swap(slab_size, other.slab_size);
+    swap(current_slab, other.current_slab);
+    swap(current_ptr, other.current_ptr);
+    swap(remaining, other.remaining);
+    swap(slabs, other.slabs);
+    return *this;
 }
 
 void* Pool::Alloc() {

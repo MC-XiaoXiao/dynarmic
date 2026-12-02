@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <initializer_list>
 #include <map>
+#include <new>
 #include <string>
 
 #include <fmt/format.h>
@@ -24,7 +25,7 @@ namespace Dynarmic::IR {
 // Start with a small slab for typical short blocks. Pool grows without
 // relocating instructions when translation or optimization needs more space.
 Block::Block(const LocationDescriptor& location)
-        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{std::make_unique<Common::Pool>(sizeof(Inst), 128)} {}
+        : location{location}, end_location{location}, cond{Cond::AL}, instruction_alloc_pool{sizeof(Inst), 128} {}
 
 Block::~Block() = default;
 
@@ -37,7 +38,7 @@ void Block::AppendNewInst(Opcode opcode, std::initializer_list<IR::Value> args) 
 }
 
 Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode opcode, std::initializer_list<Value> args) {
-    IR::Inst* inst = new (instruction_alloc_pool->Alloc()) IR::Inst(opcode, args);
+    IR::Inst* inst = new (instruction_alloc_pool.Alloc()) IR::Inst(opcode, args);
 
     return instructions.insert_before(insertion_point, inst);
 }
