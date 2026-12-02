@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -96,6 +97,51 @@ private:
         };
         using Link = std::unique_ptr<Node>;
         Link root;
+
+        // Short blocks normally share a page with neighboring translations.
+        // Store their exact intervals together, keeping the augmented tree for
+        // cross-page blocks and pages with unusually many descriptor aliases.
+        struct CompactRange {
+            ProgramCounterType lower, upper;
+            IR::LocationDescriptor location;
+        };
+        struct PageRanges {
+            std::vector<CompactRange> entries;
+            bool tree_only = false;
+        };
+        static constexpr unsigned page_bits = 12;
+        static constexpr std::size_t maximum_page_ranges = 256;
+        std::map<ProgramCounterType, PageRanges> pages;
+        ProgramCounterType cached_page{};
+        PageRanges* cached_ranges = nullptr;
+
+        bool RemovePageRange(ProgramCounterType first, ProgramCounterType last,
+                             IR::LocationDescriptor location) {
+            if (pages.empty() || (first >> page_bits) != (last >> page_bits)) return false;
+            const auto page = pages.find(first >> page_bits);
+            if (page == pages.end()) return false;
+            if (page->second.tree_only) {
+                // The marker only prevents repeatedly filling a crowded page.
+                // Once it is invalidated, allow fresh compact registrations;
+                // surviving ranges remain queryable in the tree. Retaining
+                // empty markers would accumulate metadata across recycling.
+                if (cached_ranges == &page->second) cached_ranges = nullptr;
+                pages.erase(page);
+                return false;
+            }
+            auto& entries = page->second.entries;
+            const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) {
+                return entry.lower == first && entry.upper == last && entry.location == location;
+            });
+            if (found == entries.end()) return false;
+            *found = entries.back();
+            entries.pop_back();
+            if (entries.empty()) {
+                if (cached_ranges == &page->second) cached_ranges = nullptr;
+                pages.erase(page);
+            }
+            return true;
+        }
 
         static int Height(const Link& node) { return node ? node->height : 0; }
         static void Update(Node& node) {
@@ -233,6 +279,20 @@ private:
         }
 
     public:
+        RangeIndex() = default;
+        RangeIndex(RangeIndex&& other) noexcept
+            : root(std::move(other.root)), pages(std::move(other.pages)) {
+            other.cached_ranges = nullptr;
+        }
+        RangeIndex& operator=(RangeIndex&& other) noexcept {
+            if (this != &other) {
+                cached_ranges = nullptr;
+                other.cached_ranges = nullptr;
+                root = std::move(other.root);
+                pages = std::move(other.pages);
+            }
+            return *this;
+        }
         using PreparedRange = Link;
         static PreparedRange Prepare(Interval range, IR::LocationDescriptor location) {
             return boost::icl::is_empty(range) ? nullptr :
@@ -242,18 +302,81 @@ private:
             if (prepared) Insert(root, prepared);
         }
         void Add(Interval range, IR::LocationDescriptor location) {
-            AddPrepared(Prepare(range, location));
+            if (boost::icl::is_empty(range)) return;
+            const auto first = boost::icl::first(range);
+            const auto last = boost::icl::last(range);
+            const auto page = first >> page_bits;
+            if (page != (last >> page_bits)) {
+                AddPrepared(Prepare(range, location));
+                return;
+            }
+            if (!cached_ranges || cached_page != page) {
+                auto existing = pages.find(page);
+                if (existing == pages.end()) {
+                    PageRanges initial;
+                    initial.entries.push_back({first, last, location});
+                    cached_ranges = &pages.emplace(page, std::move(initial)).first->second;
+                    cached_page = page;
+                    return;
+                }
+                cached_ranges = &existing->second;
+                cached_page = page;
+            }
+            auto& entries = cached_ranges->entries;
+            if (cached_ranges->tree_only) {
+                AddPrepared(Prepare(range, location));
+            } else if (entries.size() < maximum_page_ranges) {
+                entries.push_back({first, last, location});
+            } else {
+                // Prepare the complete migration before changing live nodes.
+                // Allocation failure must leave all previous ranges visible.
+                std::vector<PreparedRange> prepared;
+                prepared.reserve(entries.size() + 1);
+                for (const auto& entry : entries)
+                    prepared.push_back(std::make_unique<Node>(entry.lower, entry.upper, entry.location));
+                prepared.push_back(Prepare(range, location));
+                for (auto& entry : prepared) AddPrepared(std::move(entry));
+                std::vector<CompactRange>{}.swap(entries);
+                cached_ranges->tree_only = true;
+            }
         }
         void Remove(Interval range, IR::LocationDescriptor location) {
-            if (!boost::icl::is_empty(range)) Erase(root, boost::icl::first(range), boost::icl::last(range), location);
+            if (boost::icl::is_empty(range)) return;
+            const auto first = boost::icl::first(range);
+            const auto last = boost::icl::last(range);
+            if (!RemovePageRange(first, last, location))
+                Erase(root, first, last, location);
         }
         void Find(Interval range, tsl::robin_set<IR::LocationDescriptor>& found) const {
-            if (!boost::icl::is_empty(range)) Overlaps(root.get(), boost::icl::first(range), boost::icl::last(range), found);
+            if (boost::icl::is_empty(range)) return;
+            const auto first = boost::icl::first(range);
+            const auto last = boost::icl::last(range);
+            Overlaps(root.get(), first, last, found);
+            for (auto page = pages.lower_bound(first >> page_bits);
+                 page != pages.end() && page->first <= (last >> page_bits); ++page) {
+                for (const auto& entry : page->second.entries) {
+                    if (entry.lower <= last && first <= entry.upper) found.insert(entry.location);
+                }
+            }
         }
         void RemoveLocations(const tsl::robin_set<IR::LocationDescriptor>& retired) {
             root = Filter(std::move(root), retired);
+            for (auto page = pages.begin(); page != pages.end();) {
+                auto& entries = page->second.entries;
+                std::erase_if(entries, [&](const auto& entry) { return retired.contains(entry.location); });
+                if (entries.empty()) {
+                    if (cached_ranges == &page->second) cached_ranges = nullptr;
+                    page = pages.erase(page);
+                } else {
+                    ++page;
+                }
+            }
         }
-        void Clear() { root.reset(); }
+        void Clear() {
+            root.reset();
+            pages.clear();
+            cached_ranges = nullptr;
+        }
     };
     RangeIndex block_ranges;
     mcl::ihmap<IR::LocationDescriptor, DescriptorRanges> ranges_by_descriptor;
