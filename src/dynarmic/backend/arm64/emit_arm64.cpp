@@ -194,6 +194,7 @@ static void EmitAddCycles(oaknut::CodeGenerator& code, EmitContext& ctx, size_t 
 }
 
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const EmitConfig& conf, FastmemManager& fastmem_manager,
+                          RegAllocStorage& reg_alloc_storage,
                           std::vector<Relocation> relocations) {
     if (conf.very_verbose_debugging_output) {
         std::puts(IR::DumpBlock(block).c_str());
@@ -210,7 +211,7 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const 
     std::span<const int> gprs{GPR_ORDER};
     if (conf.a32_sp_in_register)
         gprs = gprs.first(gprs.size() - 1);
-    RegAlloc reg_alloc{code, fpsr_manager, gprs, FPR_ORDER, instruction_count};
+    RegAlloc reg_alloc{code, fpsr_manager, reg_alloc_storage, gprs, FPR_ORDER, instruction_count};
     EmitContext ctx{block, reg_alloc, conf, ebi, fpsr_manager, fastmem_manager, {}, {}};
 
     ebi.entry_point = code.xptr<CodePtr>();

@@ -132,6 +132,23 @@ void HostLocInfo::UpdateUses(std::span<HostLoc> locations) {
     }
 }
 
+RegAlloc::~RegAlloc() {
+    const auto reset = [](HostLocInfo& info) {
+        info.values.clear();
+        info.locked = info.uses_this_inst = info.accumulated_uses = info.expected_uses = 0;
+        info.realized = false;
+    };
+    // Include the unfinished instruction on exceptional exits. Reset without
+    // dereferencing IR pointers: the block may already be unwinding.
+    for (u64 remaining = touched_registers | used_registers; remaining; remaining &= remaining - 1) {
+        const auto index = static_cast<size_t>(std::countr_zero(remaining));
+        reset(index < 32 ? gprs[index] : fprs[index - 32]);
+    }
+    reset(flags);
+    for (auto& spill : spills)
+        reset(spill);
+}
+
 RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(IR::Inst* inst) {
     ArgumentInfo ret = {Argument{*this}, Argument{*this}, Argument{*this}, Argument{*this}};
     for (size_t i = 0; i < inst->NumArgs(); i++) {
@@ -226,6 +243,7 @@ void RegAlloc::DefineAsRegister(IR::Inst* inst, oaknut::Reg reg) {
 }
 
 void RegAlloc::UpdateAllUses() {
+    touched_registers |= used_registers;
     const std::span locations{value_locations.data(), value_locations.size()};
     // ValueInfo records locations touched by this instruction, including both
     // ends of moves. Unchanged locations have no new uses to retire.
@@ -289,7 +307,7 @@ int RegAlloc::GenerateImmediate(const IR::Value& value) {
     if constexpr (kind == HostLoc::Kind::Gpr) {
         const int new_location_index = AllocateRegister(gprs, gpr_order);
         SpillGpr(new_location_index);
-        gprs[new_location_index].SetupScratchLocation();
+        ValueInfo(HostLoc{HostLoc::Kind::Gpr, new_location_index}).SetupScratchLocation();
 
         code.MOV(oaknut::XReg{new_location_index}, value.GetImmediateAsU64());
 
@@ -297,7 +315,7 @@ int RegAlloc::GenerateImmediate(const IR::Value& value) {
     } else if constexpr (kind == HostLoc::Kind::Fpr) {
         const int new_location_index = AllocateRegister(fprs, fpr_order);
         SpillFpr(new_location_index);
-        fprs[new_location_index].SetupScratchLocation();
+        ValueInfo(HostLoc{HostLoc::Kind::Fpr, new_location_index}).SetupScratchLocation();
 
         code.MOV(Xscratch0, value.GetImmediateAsU64());
         code.FMOV(oaknut::DReg{new_location_index}, Xscratch0);

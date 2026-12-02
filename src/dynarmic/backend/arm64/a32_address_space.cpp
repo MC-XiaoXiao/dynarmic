@@ -18,6 +18,7 @@
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
+#include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
@@ -634,11 +635,14 @@ std::shared_ptr<const A32::NativeCodeTemplate> A32AddressSpace::BuildTemplate(IR
             return inst.IsCoprocessorInstruction() || inst.GetOpcode() == IR::Opcode::CallHostFunction;
         }))
         return {};
+    if (!reg_alloc_storage)
+        reg_alloc_storage = std::make_unique<RegAllocStorage>();
     code.set_offset(0);
     emission_source = &source;
     SCOPE_EXIT { emission_source = nullptr; };
     UnprotectCodeMemory();
     auto info = EmitArm64(code, block, GetEmitConfig(), fastmem_manager,
+                          *reg_alloc_storage,
                           std::move(emission_relocations));
     SCOPE_EXIT { RecycleEmissionRelocations(info.relocations); };
     if (!A32NativeCodeTemplate::Eligible(source, block, info))

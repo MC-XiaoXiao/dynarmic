@@ -32,6 +32,7 @@
 namespace Dynarmic::Backend::Arm64 {
 
 struct StackLayout;
+struct RegAllocStorage;
 
 class AddressSpace : protected NativeCodeSegments<std::byte> {
 public:
@@ -114,6 +115,7 @@ protected:
     oaknut::CodeGenerator code;
     std::unique_ptr<u32[]> emission_buffer;
     std::vector<Relocation> emission_relocations;
+    std::unique_ptr<RegAllocStorage> reg_alloc_storage;
     ColdCodeLayout cold_code;
 
     struct CodeIndex {

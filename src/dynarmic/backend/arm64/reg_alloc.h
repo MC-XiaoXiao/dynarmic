@@ -155,12 +155,31 @@ struct HostLocInfo final {
     void UpdateUses(std::span<HostLoc>);
 };
 
+// One emission lane owns this workspace. Keep alias and dense-index capacity
+// across blocks; no IR pointer remains live after the RegAlloc scope ends.
+struct RegAllocStorage {
+    std::array<HostLocInfo, 32> gprs;
+    std::array<HostLocInfo, 32> fprs;
+    HostLocInfo flags;
+    boost::container::static_vector<HostLocInfo, SpillCount> spills;
+    boost::container::small_vector<u64, 4> defined_insts;
+    boost::container::small_vector<HostLoc, 64> value_locations;
+};
+
 class RegAlloc final {
 public:
     using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
 
-    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, std::span<const int> gpr_order, std::span<const int> fpr_order, size_t instruction_count)
-            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order}, defined_insts((instruction_count + 63) / 64, 0), value_locations(instruction_count, HostLoc{HostLoc::Kind::Gpr, -1}) {}
+    explicit RegAlloc(oaknut::CodeGenerator& code, FpsrManager& fpsr_manager, RegAllocStorage& storage, std::span<const int> gpr_order, std::span<const int> fpr_order, size_t instruction_count)
+            : code{code}, fpsr_manager{fpsr_manager}, gpr_order{gpr_order}, fpr_order{fpr_order},
+              gprs{storage.gprs}, fprs{storage.fprs}, flags{storage.flags}, spills{storage.spills},
+              defined_insts{storage.defined_insts}, value_locations{storage.value_locations} {
+        defined_insts.assign((instruction_count + 63) / 64, 0);
+        value_locations.assign(instruction_count, HostLoc{HostLoc::Kind::Gpr, -1});
+    }
+    ~RegAlloc();
+    RegAlloc(const RegAlloc&) = delete;
+    RegAlloc& operator=(const RegAlloc&) = delete;
 
     ArgumentInfo GetArgumentInfo(IR::Inst* inst);
     bool WasValueDefined(IR::Inst* inst) const;
@@ -331,13 +350,14 @@ private:
     std::span<const int> gpr_order;
     std::span<const int> fpr_order;
 
-    std::array<HostLocInfo, 32> gprs;
-    std::array<HostLocInfo, 32> fprs;
-    HostLocInfo flags;
+    std::array<HostLocInfo, 32>& gprs;
+    std::array<HostLocInfo, 32>& fprs;
+    HostLocInfo& flags;
     // Construct metadata only when a fixed spill slot is first used.
-    boost::container::static_vector<HostLocInfo, SpillCount> spills;
+    boost::container::static_vector<HostLocInfo, SpillCount>& spills;
     u64 used_spills = 0;
     u64 used_registers = 0;
+    u64 touched_registers = 0;
 
     void MarkValueDefined(const IR::Inst* inst) {
         const size_t name = inst->GetName();
@@ -347,11 +367,11 @@ private:
 
     // EmitArm64 assigns dense names after all IR transforms. Small blocks keep
     // their definition bits inline without allocating or hashing IR pointers.
-    boost::container::small_vector<u64, 4> defined_insts;
+    boost::container::small_vector<u64, 4>& defined_insts;
 
     // Dense names also index locations. Expired entries are harmless: lookup
     // checks the existing alias list before accepting a cached location.
-    boost::container::small_vector<HostLoc, 64> value_locations;
+    boost::container::small_vector<HostLoc, 64>& value_locations;
 };
 
 template<typename T>

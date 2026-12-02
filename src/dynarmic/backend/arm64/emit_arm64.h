@@ -38,6 +38,7 @@ enum class Opcode;
 namespace Dynarmic::Backend::Arm64 {
 
 struct EmitContext;
+struct RegAllocStorage;
 
 using CodePtr = std::byte*;
 
@@ -213,6 +214,7 @@ struct EmitConfig {
 };
 
 EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block& block, const EmitConfig& emit_conf, FastmemManager& fastmem_manager,
+                          RegAllocStorage& reg_alloc_storage,
                           std::vector<Relocation> relocations = {});
 
 template<IR::Opcode op>

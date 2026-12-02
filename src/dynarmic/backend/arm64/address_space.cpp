@@ -16,6 +16,7 @@
 #include "dynarmic/backend/arm64/abi.h"
 #include "dynarmic/backend/arm64/devirtualize.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
+#include "dynarmic/backend/arm64/reg_alloc.h"
 #include "dynarmic/backend/arm64/stack_layout.h"
 #include "dynarmic/common/cast_util.h"
 #include "dynarmic/common/fp/fpcr.h"
@@ -295,6 +296,8 @@ void AddressSpace::EnsureEmissionSpace() {
 }
 
 const CachedBlockInfo& AddressSpace::Emit(IR::Block& block) {
+    if (!reg_alloc_storage)
+        reg_alloc_storage = std::make_unique<RegAllocStorage>();
     EnsureEmissionSpace();
 
     UnprotectCodeMemory();
@@ -302,6 +305,7 @@ const CachedBlockInfo& AddressSpace::Emit(IR::Block& block) {
     oaknut::CodeGenerator scratch{emission_buffer.get(), emission_buffer.get()};
     auto& emitter = code_segments.empty() ? code : scratch;
     EmittedBlockInfo block_info = EmitArm64(emitter, block, GetEmitConfig(), fastmem_manager,
+                                           *reg_alloc_storage,
                                            std::move(emission_relocations));
     CaptureEmittedBlock(block, block_info);
     if (!code_segments.empty())
