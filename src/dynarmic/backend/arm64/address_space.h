@@ -64,7 +64,7 @@ protected:
     virtual EmitConfig GetEmitConfig() = 0;
     virtual void CodeTranslationCompleted(const IR::Block&, u64) const noexcept {}
     virtual void CaptureEmittedBlock(const IR::Block&, EmittedBlockInfo&) {}
-    virtual void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) = 0;
+    virtual void RegisterNewBasicBlock(const IR::Block& block, const CachedBlockInfo& block_info) = 0;
     virtual CodePtr PublishEntry(IR::LocationDescriptor, CodePtr code) { return code; }
     virtual void FinishEntryPublication(IR::LocationDescriptor, CodePtr) {}
 
@@ -82,9 +82,9 @@ protected:
 
     size_t GetRemainingSize();
     void EnsureEmissionSpace();
-    const EmittedBlockInfo& Emit(IR::Block& ir_block);
+    const CachedBlockInfo& Emit(IR::Block& ir_block);
     // Fixed relocations are consumed synchronously, never retained by the cache.
-    const EmittedBlockInfo& PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
+    const CachedBlockInfo& PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
                                        std::span<const Relocation> fixed_relocations = {});
     void Link(const EmittedBlockInfo& block, std::span<const Relocation> fixed_relocations);
     void RecycleEmissionRelocations(std::vector<Relocation>& relocations);
@@ -119,12 +119,15 @@ protected:
     struct CodeIndex {
         struct Block {
             IR::LocationDescriptor location;
-            EmittedBlockInfo info;
+            CachedBlockInfo info;
         };
         // Host entries are published in increasing order within each segment.
         // The info already owns its entry address, so one append-only sequence
         // serves reverse lookup, cold ownership and relocation lifetime.
         boost::container::vector<Block> blocks;
+        // Sparse maps are indexed by ordinal; moving their flat-map owners does
+        // not move the relocation buffers referenced by incoming block links.
+        boost::container::vector<CachedBlockInfo::Extra> extras;
         struct ColdOwner {
             u32 offset;
             u32 block_index;

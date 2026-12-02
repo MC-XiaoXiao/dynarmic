@@ -121,7 +121,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     EnsureEmissionSpace();
     const auto translation_started = std::chrono::steady_clock::now();
     IR::Block ir_block = GenerateIR(descriptor);
-    const EmittedBlockInfo& block_info = Emit(ir_block);
+    const CachedBlockInfo& block_info = Emit(ir_block);
     const auto translation_nanoseconds = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - translation_started).count());
@@ -294,7 +294,7 @@ void AddressSpace::EnsureEmissionSpace() {
     }
 }
 
-const EmittedBlockInfo& AddressSpace::Emit(IR::Block& block) {
+const CachedBlockInfo& AddressSpace::Emit(IR::Block& block) {
     EnsureEmissionSpace();
 
     UnprotectCodeMemory();
@@ -311,11 +311,19 @@ const EmittedBlockInfo& AddressSpace::Emit(IR::Block& block) {
     return cached_info;
 }
 
-const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
+const CachedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
                                                   std::span<const Relocation> fixed_relocations) {
+    auto& index = code_indexes[current_segment];
+    // Grow before installing incoming references. These owners move without
+    // moving the map buffers, while ordinals remain stable across growth.
+    auto extra_index = CachedBlockInfo::no_extra;
+    if (!block_info.block_relocations.empty() || !block_info.fastmem_patch_info.empty()) {
+        ASSERT(index.extras.size() < CachedBlockInfo::no_extra);
+        extra_index = static_cast<u32>(index.extras.size());
+        index.extras.emplace_back();
+    }
     const CodePtr published_entry = PublishEntry(location, block_info.entry_point);
     block_descriptors[location].entry_offset = EncodeEntry(published_entry);
-    auto& index = code_indexes[current_segment];
     auto& blocks = index.blocks;
     ASSERT(blocks.empty() ||
            std::less<CodePtr>{}(blocks.back().info.entry_point, block_info.entry_point));
@@ -326,8 +334,13 @@ const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor locati
     // The cache owns relocation metadata. Move it once instead of copying
     // its per-block containers into the index and back to the dispatcher.
     // Appending keeps cold-owner ordinals stable across vector growth.
-    blocks.push_back({location, std::move(block_info)});
-    const EmittedBlockInfo& cached_info = blocks.back().info;
+    if (extra_index != CachedBlockInfo::no_extra) {
+        auto& extra = index.extras[extra_index];
+        extra.block_relocations = std::move(block_info.block_relocations);
+        extra.fastmem_patch_info = std::move(block_info.fastmem_patch_info);
+    }
+    blocks.push_back({location, CachedBlockInfo{std::move(block_info), extra_index}});
+    const CachedBlockInfo& cached_info = blocks.back().info;
     if (cached_info.cold_offset) {
         const auto offset = static_cast<size_t>(cached_info.CodeAddress(cached_info.hot_size) -
                                               code_segments[current_segment].begin);
@@ -599,8 +612,12 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
         }
 
         const auto& info = block->info;
-        const auto patch_entry = info.fastmem_patch_info.find(host_ptr - info.entry_point);
-        if (patch_entry == info.fastmem_patch_info.end()) {
+        if (info.extra_index == CachedBlockInfo::no_extra) {
+            goto fail;
+        }
+        const auto& patch_info = FindCodeIndex(host_ptr)->extras[info.extra_index].fastmem_patch_info;
+        const auto patch_entry = patch_info.find(host_ptr - info.entry_point);
+        if (patch_entry == patch_info.end()) {
             goto fail;
         }
 

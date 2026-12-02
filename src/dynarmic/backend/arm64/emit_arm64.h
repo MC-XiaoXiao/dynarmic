@@ -104,7 +104,7 @@ struct BlockRelocation {
     BlockRelocationType type;
 };
 
-struct EmittedBlockInfo {
+struct BlockCodeLayout {
     CodePtr entry_point;
     size_t size;
     u32 hot_size{};
@@ -113,6 +113,9 @@ struct EmittedBlockInfo {
         return entry_point + (cold_offset && offset >= hot_size
             ? cold_offset + offset - hot_size : offset);
     }
+};
+
+struct EmittedBlockInfo : BlockCodeLayout {
     std::vector<Relocation> relocations;
     // Each block has few link targets and fastmem sites. Flat maps avoid
     // embedding two hash-table control structures in every cached block.
@@ -125,6 +128,23 @@ struct EmittedBlockInfo {
         return shared_block_relocations ? *shared_block_relocations : block_relocations;
     }
     boost::container::flat_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
+};
+
+// Published code no longer needs the emitter's fixed-relocation workspace.
+// Native templates already own their immutable block links; keep the uncommon
+// mutable maps out of the append-only reverse index.
+struct CachedBlockInfo : BlockCodeLayout {
+    struct Extra {
+        EmittedBlockInfo::BlockRelocationMap block_relocations;
+        decltype(EmittedBlockInfo::fastmem_patch_info) fastmem_patch_info;
+    };
+    std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap> shared_block_relocations;
+    static constexpr u32 no_extra = ~u32{};
+    u32 extra_index;
+
+    CachedBlockInfo(EmittedBlockInfo&& info, u32 extra_index_)
+        : BlockCodeLayout{info}, shared_block_relocations{std::move(info.shared_block_relocations)},
+          extra_index{extra_index_} {}
 };
 
 struct EmitConfig {

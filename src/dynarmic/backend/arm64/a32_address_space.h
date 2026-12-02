@@ -67,7 +67,7 @@ protected:
     EmitConfig GetEmitConfig() override;
     void CodeTranslationCompleted(const IR::Block& block, u64 translation_nanoseconds) const noexcept override;
     void CaptureEmittedBlock(const IR::Block& block, EmittedBlockInfo& info) override;
-    void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+    void RegisterNewBasicBlock(const IR::Block& block, const CachedBlockInfo& block_info) override;
     CodePtr PublishEntry(IR::LocationDescriptor, CodePtr) override;
     void FinishEntryPublication(IR::LocationDescriptor, CodePtr) override;
 

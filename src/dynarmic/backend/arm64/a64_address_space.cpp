@@ -600,7 +600,7 @@ EmitConfig A64AddressSpace::GetEmitConfig() {
     };
 }
 
-void A64AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+void A64AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const CachedBlockInfo&) {
     const A64::LocationDescriptor descriptor{block.Location()};
     const A64::LocationDescriptor end_location{block.EndLocation()};
     const auto range = boost::icl::discrete_interval<u64>::closed(descriptor.PC(), end_location.PC() - 1);
