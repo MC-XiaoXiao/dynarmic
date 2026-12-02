@@ -91,8 +91,12 @@ protected:
     template<bool Synchronize = false>
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, std::span<const BlockRelocation> block_relocations_list);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+    void RelinkForDescriptor(IR::LocationDescriptor target_descriptor);
+    void RelinkReferences(u32 head, CodePtr target_ptr);
+    u32 EncodeEntry(CodePtr entry) const;
+    CodePtr DecodeEntry(u32 offset) const;
     // True means a quiescent publication may still be required.
-    bool RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+    bool RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor);
     void PublishBranch(CodePtr patch, CodePtr target);
     void EnableSegmentedCache();
     void ResetColdCodeLayout();
@@ -112,9 +116,6 @@ protected:
     std::vector<Relocation> emission_relocations;
     ColdCodeLayout cold_code;
 
-    // A IR::LocationDescriptor will have one current CodePtr.
-    // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
-    tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
     struct CodeIndex {
         struct Block {
             IR::LocationDescriptor location;
@@ -152,7 +153,15 @@ protected:
     // Each reference covers at least one instruction in the code cache, so
     // the 128 MiB maximum leaves room for all slots in a 32-bit index. Keep
     // the hash buckets compact and reuse slots released by segment retirement.
-    tsl::robin_map<IR::LocationDescriptor, u32, DescriptorHash> block_reference_heads;
+    struct DescriptorInfo {
+        // Every published body/trampoline belongs to mem (at most 128 MiB).
+        // The invalid offset denotes an incoming-only target. Offset zero is valid.
+        u32 entry_offset = invalid_block_reference;
+        u32 head = invalid_block_reference;
+    };
+    // Published entries and incoming heads share a lookup. Invalidation clears
+    // only entry: incoming sources survive until their physical segment retires.
+    tsl::robin_map<IR::LocationDescriptor, DescriptorInfo, DescriptorHash> block_descriptors;
     std::vector<BlockReference> block_references;
     u32 free_block_reference = invalid_block_reference;
 

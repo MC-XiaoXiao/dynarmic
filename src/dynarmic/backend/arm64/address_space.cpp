@@ -38,7 +38,7 @@ AddressSpace::AddressSpace(size_t code_cache_size)
         , fastmem_manager(exception_handler) {
     // Mixed descriptor bits keep this large metadata index compact without
     // clustering aligned guest addresses in the power-of-two bucket table.
-    block_reference_heads.max_load_factor(0.8f);
+    block_descriptors.max_load_factor(0.8f);
     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
 
     exception_handler.Register(mem, code_cache_size);
@@ -50,10 +50,22 @@ AddressSpace::AddressSpace(size_t code_cache_size)
 AddressSpace::~AddressSpace() = default;
 
 CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) const {
-    if (const auto iter = block_entries.find(descriptor); iter != block_entries.end()) {
-        return iter->second;
+    if (const auto iter = block_descriptors.find(descriptor); iter != block_descriptors.end()) {
+        return DecodeEntry(iter->second.entry_offset);
     }
     return nullptr;
+}
+
+u32 AddressSpace::EncodeEntry(CodePtr entry) const {
+    // Emit places scratch output into mem before publication. A32 tiered
+    // trampolines use code.xptr(), which also points into this allocation.
+    const auto offset = reinterpret_cast<size_t>(entry) - reinterpret_cast<size_t>(mem.ptr());
+    ASSERT(offset < code_cache_size);
+    return static_cast<u32>(offset);
+}
+
+CodePtr AddressSpace::DecodeEntry(u32 offset) const {
+    return offset == invalid_block_reference ? nullptr : reinterpret_cast<CodePtr>(mem.ptr()) + offset;
 }
 
 const AddressSpace::CodeIndex* AddressSpace::FindCodeIndex(CodePtr address) const {
@@ -145,16 +157,17 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
     UnprotectCodeMemory();
 
     for (const auto& descriptor : descriptors) {
-        const auto iter = block_entries.find(descriptor);
-        if (iter == block_entries.end()) {
+        const auto iter = block_descriptors.find(descriptor);
+        if (iter == block_descriptors.end() || iter->second.entry_offset == invalid_block_reference) {
             continue;
         }
 
         // Unlink before removal because InvalidateBasicBlocks can be called within a fastmem callback,
         // and the currently executing block may have references to itself which need to be unlinked.
-        RelinkForDescriptor(descriptor, nullptr);
-
-        block_entries.erase(iter);
+        RelinkReferences(iter->second.head, nullptr);
+        iter.value().entry_offset = invalid_block_reference;
+        if (iter->second.head == invalid_block_reference)
+            block_descriptors.erase(iter);
     }
 
     ProtectCodeMemory();
@@ -165,11 +178,10 @@ void AddressSpace::ClearCache() {
     if (fast_dispatch_cache) {
         fast_dispatch_cache->Clear();
     }
-    block_entries.clear();
+    block_descriptors.clear();
     for (auto& index : code_indexes)
         index = {};
     reset_code_segments();
-    block_reference_heads.clear();
     std::vector<BlockReference>{}.swap(block_references);
     free_block_reference = invalid_block_reference;
     code.set_offset(prelude_info.end_of_prelude);
@@ -221,8 +233,8 @@ void AddressSpace::RetireCodeIndex(
     const auto& retired = code_segments[segment];
     // Remove sources before destroying their immutable relocation buffers.
     // Incoming references from surviving segments remain available for relinking.
-    for (auto it = block_reference_heads.begin(); it != block_reference_heads.end();) {
-        auto* link = &it.value();
+    for (auto it = block_descriptors.begin(); it != block_descriptors.end();) {
+        auto* link = &it.value().head;
         while (*link != invalid_block_reference) {
             auto& source = block_references[*link];
             if (source.entry_point >= retired.begin && source.entry_point < retired.end) {
@@ -234,14 +246,19 @@ void AddressSpace::RetireCodeIndex(
                 link = &source.next;
             }
         }
-        if (it.value() == invalid_block_reference)
-            it = block_reference_heads.erase(it);
+        if (it->second.head == invalid_block_reference && it->second.entry_offset == invalid_block_reference)
+            it = block_descriptors.erase(it);
         else
             ++it;
     }
     for (auto location : locations) {
-        RelinkForDescriptor(location, nullptr);
-        block_entries.erase(location);
+        const auto iter = block_descriptors.find(location);
+        if (iter == block_descriptors.end())
+            continue;
+        RelinkReferences(iter->second.head, nullptr);
+        iter.value().entry_offset = invalid_block_reference;
+        if (iter->second.head == invalid_block_reference)
+            block_descriptors.erase(iter);
     }
     code_indexes[segment] = {};
 }
@@ -296,7 +313,8 @@ const EmittedBlockInfo& AddressSpace::Emit(IR::Block& block) {
 
 const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
                                                   std::span<const Relocation> fixed_relocations) {
-    block_entries.insert_or_assign(location, PublishEntry(location, block_info.entry_point));
+    const CodePtr published_entry = PublishEntry(location, block_info.entry_point);
+    block_descriptors[location].entry_offset = EncodeEntry(published_entry);
     auto& index = code_indexes[current_segment];
     auto& blocks = index.blocks;
     ASSERT(blocks.empty() ||
@@ -320,7 +338,7 @@ const EmittedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor locati
     }
 
     if (!defer_block_linking)
-        RelinkForDescriptor(location, Get(location));
+        RelinkForDescriptor(location, published_entry);
 
     const auto hot_size = cached_info.cold_offset ? cached_info.hot_size : cached_info.size;
     mem.invalidate(reinterpret_cast<u32*>(cached_info.entry_point), hot_size);
@@ -430,7 +448,8 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
 
     for (const auto& [target_descriptor, sites] : block_info.BlockRelocations()) {
         const std::span list{sites.data(), sites.size()};
-        auto& head = block_reference_heads.try_emplace(target_descriptor, invalid_block_reference).first.value();
+        auto& target = block_descriptors.try_emplace(target_descriptor).first.value();
+        auto& head = target.head;
         if (free_block_reference == invalid_block_reference) {
             const auto index = static_cast<u32>(block_references.size());
             block_references.push_back({block_info.entry_point, list, head});
@@ -441,7 +460,7 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
             block_references[index] = {block_info.entry_point, list, head};
             head = index;
         }
-        LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
+        LinkBlockLinks(block_info.entry_point, DecodeEntry(target.entry_offset), list);
     }
 }
 
@@ -503,19 +522,18 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
     }
 }
 
-bool AddressSpace::RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
+bool AddressSpace::RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor) {
 #if !defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) && !defined(__APPLE__) && !defined(__OpenBSD__)
     // The target's cache maintenance has completed before this publication.
     // AArch64 permits concurrent NOP/B replacement: an executor may take
     // either the correct dispatcher fallback or the synchronized new target.
     // ADRL is a multi-instruction update and still requires quiescence.
-    if (!target_ptr)
+    const auto target = block_descriptors.find(target_descriptor);
+    if (target == block_descriptors.end() || target->second.entry_offset == invalid_block_reference)
         return false;
-    const auto head = block_reference_heads.find(target_descriptor);
-    if (head == block_reference_heads.end())
-        return false;
+    const auto target_ptr = DecodeEntry(target->second.entry_offset);
     bool deferred_address_links = false;
-    for (auto index = head->second; index != invalid_block_reference; index = block_references[index].next) {
+    for (auto index = target->second.head; index != invalid_block_reference; index = block_references[index].next) {
         const auto& reference = block_references[index];
         for (const auto [offset, type] : reference.relocations) {
             if (type != BlockRelocationType::Branch) {
@@ -533,7 +551,6 @@ bool AddressSpace::RelinkBranchesForDescriptor(IR::LocationDescriptor target_des
 #else
     // Mappings that change executable permissions retain deferred linking.
     (void)target_descriptor;
-    (void)target_ptr;
     return true;
 #endif
 }
@@ -549,10 +566,19 @@ void AddressSpace::PublishBranch(CodePtr patch, CodePtr target) {
 }
 
 void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
-    const auto head = block_reference_heads.find(target_descriptor);
-    if (head == block_reference_heads.end())
-        return;
-    for (auto index = head->second; index != invalid_block_reference; index = block_references[index].next) {
+    const auto target = block_descriptors.find(target_descriptor);
+    if (target != block_descriptors.end())
+        RelinkReferences(target->second.head, target_ptr);
+}
+
+void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor) {
+    const auto target = block_descriptors.find(target_descriptor);
+    if (target != block_descriptors.end())
+        RelinkReferences(target->second.head, DecodeEntry(target->second.entry_offset));
+}
+
+void AddressSpace::RelinkReferences(u32 head, CodePtr target_ptr) {
+    for (auto index = head; index != invalid_block_reference; index = block_references[index].next) {
         const auto& reference = block_references[index];
         LinkBlockLinks<true>(reference.entry_point, target_ptr, reference.relocations);
     }

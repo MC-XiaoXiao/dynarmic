@@ -46,11 +46,11 @@ public:
     bool IsBaseline(IR::LocationDescriptor location) const;
     size_t SpaceRemaining() { return GetRemainingSize(); }
     bool PublishBranchLinks(IR::LocationDescriptor descriptor) {
-        return RelinkBranchesForDescriptor(descriptor, Get(descriptor));
+        return RelinkBranchesForDescriptor(descriptor);
     }
     void PublishLinks(IR::LocationDescriptor descriptor) {
         UnprotectCodeMemory();
-        RelinkForDescriptor(descriptor, Get(descriptor));
+        RelinkForDescriptor(descriptor);
         ProtectCodeMemory();
     }
     A32::NativeCodeSlab::CacheStats SharedCacheStats() const;
