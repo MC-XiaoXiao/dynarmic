@@ -24,6 +24,13 @@
 
 namespace Dynarmic::Backend::Arm64 {
 
+static u32 EncodeBlockBranch(CodePtr patch, CodePtr target) {
+    u32 instruction;
+    oaknut::CodeGenerator branch{&instruction, reinterpret_cast<u32*>(patch)};
+    branch.B(static_cast<const void*>(target));
+    return instruction;
+}
+
 AddressSpace::AddressSpace(size_t code_cache_size)
         : code_cache_size(code_cache_size)
         , mem(code_cache_size)
@@ -444,12 +451,24 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
 
     CodePtr modified_begin = block_relocations_list.empty() ? entry_point : entry_point + block_relocations_list.front().code_offset;
     CodePtr modified_end = modified_begin;
+    bool modified = false;
     for (auto [ptr_offset, type] : block_relocations_list) {
         CodeGenerator c{mem.ptr(), mem.ptr()};
         c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
 
         switch (type) {
         case BlockRelocationType::Branch:
+            if constexpr (Synchronize) {
+                auto* word = reinterpret_cast<u32*>(entry_point + ptr_offset);
+                const auto instruction = target_ptr ? EncodeBlockBranch(entry_point + ptr_offset, target_ptr) : 0xd503201fU;
+                // Incoming source blocks have already been synchronized. The
+                // active-executor pass may have published this exact B before
+                // the quiescent pass gets here; do not republish it.
+                if (std::atomic_ref<u32>{*word}.load(std::memory_order_relaxed) == instruction)
+                    continue;
+                c.dw(instruction);
+                break;
+            }
             if (target_ptr) {
                 c.B((void*)target_ptr);
             } else {
@@ -467,6 +486,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
             ASSERT_FALSE("Invalid BlockRelocationType");
         }
         if constexpr (Synchronize) {
+            modified = true;
             const auto begin = entry_point + ptr_offset;
             const auto end = c.xptr<CodePtr>();
             modified_begin = std::min(modified_begin, begin);
@@ -474,7 +494,7 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
         }
     }
     if constexpr (Synchronize) {
-        if (block_relocations_list.empty())
+        if (!modified)
             return;
         // Relinking changes only these instructions. Keep Oaknut's complete
         // cache-maintenance sequence, including multi-instruction ADRL sites.
@@ -482,37 +502,44 @@ void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr targe
     }
 }
 
-void AddressSpace::RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
+bool AddressSpace::RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
 #if !defined(DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT) && !defined(__APPLE__) && !defined(__OpenBSD__)
     // The target's cache maintenance has completed before this publication.
     // AArch64 permits concurrent NOP/B replacement: an executor may take
     // either the correct dispatcher fallback or the synchronized new target.
     // ADRL is a multi-instruction update and still requires quiescence.
     if (!target_ptr)
-        return;
+        return false;
     const auto head = block_reference_heads.find(target_descriptor);
     if (head == block_reference_heads.end())
-        return;
+        return false;
+    bool deferred_address_links = false;
     for (auto index = head->second; index != invalid_block_reference; index = block_references[index].next) {
         const auto& reference = block_references[index];
         for (const auto [offset, type] : reference.relocations) {
-            if (type != BlockRelocationType::Branch)
+            if (type != BlockRelocationType::Branch) {
+                deferred_address_links = true;
                 continue;
-            PublishBranch(reference.entry_point + offset, target_ptr);
+            }
+            const auto patch = reference.entry_point + offset;
+            const auto instruction = EncodeBlockBranch(patch, target_ptr);
+            if (std::atomic_ref<u32>{*reinterpret_cast<u32*>(patch)}.load(std::memory_order_relaxed) != instruction)
+                PublishBranch(patch, target_ptr);
         }
     }
+    // Sources linked after this pass see the already published target in Get().
+    return deferred_address_links;
 #else
     // Mappings that change executable permissions retain deferred linking.
     (void)target_descriptor;
     (void)target_ptr;
+    return true;
 #endif
 }
 
 void AddressSpace::PublishBranch(CodePtr patch, CodePtr target) {
-    u32 instruction;
     auto* word = reinterpret_cast<u32*>(patch);
-    oaknut::CodeGenerator branch{&instruction, word};
-    branch.B(static_cast<const void*>(target));
+    const auto instruction = EncodeBlockBranch(patch, target);
     static_assert(std::atomic_ref<u32>::is_always_lock_free);
     static_assert(std::atomic_ref<u32>::required_alignment <= alignof(u32));
     // Reuse AArch64's permitted concurrent B replacement, as for block links.

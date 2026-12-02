@@ -45,8 +45,8 @@ public:
     std::shared_ptr<const A32::NativeCodeTemplate> BuildTemplate(IR::Block& block, const A32::UserConfig& source);
     bool IsBaseline(IR::LocationDescriptor location) const;
     size_t SpaceRemaining() { return GetRemainingSize(); }
-    void PublishBranchLinks(IR::LocationDescriptor descriptor) {
-        RelinkBranchesForDescriptor(descriptor, Get(descriptor));
+    bool PublishBranchLinks(IR::LocationDescriptor descriptor) {
+        return RelinkBranchesForDescriptor(descriptor, Get(descriptor));
     }
     void PublishLinks(IR::LocationDescriptor descriptor) {
         UnprotectCodeMemory();

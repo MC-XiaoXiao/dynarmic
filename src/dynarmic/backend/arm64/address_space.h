@@ -91,7 +91,8 @@ protected:
     template<bool Synchronize = false>
     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, std::span<const BlockRelocation> block_relocations_list);
     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
-    void RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+    // True means a quiescent publication may still be required.
+    bool RelinkBranchesForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
     void PublishBranch(CodePtr patch, CodePtr target);
     void EnableSegmentedCache();
     void ResetColdCodeLayout();
