@@ -122,7 +122,7 @@ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
     EnsureEmissionSpace();
     const auto translation_started = std::chrono::steady_clock::now();
     IR::Block ir_block = GenerateIR(descriptor);
-    const CachedBlockInfo& block_info = Emit(ir_block);
+    const CachedBlockInfo& block_info = Emit(ir_block).cached_info;
     const auto translation_nanoseconds = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - translation_started).count());
@@ -295,7 +295,7 @@ void AddressSpace::EnsureEmissionSpace() {
     }
 }
 
-const CachedBlockInfo& AddressSpace::Emit(IR::Block& block) {
+AddressSpace::BlockPublication AddressSpace::Emit(IR::Block& block) {
     if (!reg_alloc_storage)
         reg_alloc_storage = std::make_unique<RegAllocStorage>();
     EnsureEmissionSpace();
@@ -310,13 +310,13 @@ const CachedBlockInfo& AddressSpace::Emit(IR::Block& block) {
     CaptureEmittedBlock(block, block_info);
     if (!code_segments.empty())
         PlaceBlock(block_info, block_info.entry_point);
-    const auto& cached_info = PublishBlock(block.Location(), std::move(block_info));
-    RegisterNewBasicBlock(block, cached_info);
-    return cached_info;
+    const auto publication = PublishBlock(block.Location(), std::move(block_info));
+    RegisterNewBasicBlock(block, publication.cached_info);
+    return publication;
 }
 
-const CachedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
-                                                  std::span<const Relocation> fixed_relocations) {
+AddressSpace::BlockPublication AddressSpace::PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
+                                                        std::span<const Relocation> fixed_relocations) {
     auto& index = code_indexes[current_segment];
     // Grow before installing incoming references. These owners move without
     // moving the map buffers, while ordinals remain stable across growth.
@@ -375,7 +375,7 @@ const CachedBlockInfo& AddressSpace::PublishBlock(IR::LocationDescriptor locatio
     }
     ProtectCodeMemory();
 
-    return cached_info;
+    return {cached_info, published_entry};
 }
 
 void AddressSpace::RecycleEmissionRelocations(std::vector<Relocation>& relocations) {

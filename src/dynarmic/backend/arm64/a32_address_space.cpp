@@ -625,8 +625,8 @@ A32::NativeCodeSlab::BlockDescriptor A32AddressSpace::EmitShared(IR::Block& bloc
     emission_source = &source;
     emitted_template.reset();
     SCOPE_EXIT { emission_source = nullptr; emitted_template.reset(); };
-    const auto& emitted = Emit(block);
-    return {Get(block.Location()), emitted.size, 0, false, std::move(emitted_template)};
+    const auto emitted = Emit(block);
+    return {emitted.published_entry, emitted.cached_info.size, 0, false, std::move(emitted_template)};
 }
 
 std::shared_ptr<const A32::NativeCodeTemplate> A32AddressSpace::BuildTemplate(IR::Block& block, const A32::UserConfig& source) {
@@ -708,11 +708,11 @@ A32::NativeCodeSlab::BlockDescriptor A32AddressSpace::ImportTemplate(
     info.hot_size = native_template->hot_size;
     info.shared_block_relocations = native_template->block_relocations;
     PlaceBlock(info, native_template->payload.Words().data());
-    const auto& emitted = PublishBlock(native_template->location, std::move(info), native_template->payload.Relocations());
+    const auto emitted = PublishBlock(native_template->location, std::move(info), native_template->payload.Relocations());
     const A32::LocationDescriptor start{native_template->location};
     const A32::LocationDescriptor end{native_template->end_location};
     block_ranges.AddRange(boost::icl::discrete_interval<u32>::closed(start.PC(), end.PC() - 1), start);
-    return {Get(native_template->location), emitted.size, 0, false, {}};
+    return {emitted.published_entry, emitted.cached_info.size, 0, false, {}};
 }
 
 EmitConfig A32AddressSpace::GetEmitConfig() {

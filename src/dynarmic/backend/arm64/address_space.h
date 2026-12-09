@@ -83,10 +83,15 @@ protected:
 
     size_t GetRemainingSize();
     void EnsureEmissionSpace();
-    const CachedBlockInfo& Emit(IR::Block& ir_block);
+    struct BlockPublication {
+        const CachedBlockInfo& cached_info;
+        // Tiered entries may point to a stable trampoline rather than the body.
+        CodePtr published_entry;
+    };
+    BlockPublication Emit(IR::Block& ir_block);
     // Fixed relocations are consumed synchronously, never retained by the cache.
-    const CachedBlockInfo& PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
-                                       std::span<const Relocation> fixed_relocations = {});
+    BlockPublication PublishBlock(IR::LocationDescriptor location, EmittedBlockInfo block_info,
+                                  std::span<const Relocation> fixed_relocations = {});
     void Link(const EmittedBlockInfo& block, std::span<const Relocation> fixed_relocations);
     void RecycleEmissionRelocations(std::vector<Relocation>& relocations);
     template<bool Synchronize = false>
