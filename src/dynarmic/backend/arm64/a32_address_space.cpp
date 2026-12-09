@@ -341,6 +341,15 @@ tsl::robin_set<IR::LocationDescriptor> A32AddressSpace::InvalidateCacheRanges(co
     return locations;
 }
 
+bool A32AddressSpace::InvalidateEmptyCacheRange(u32 start_address, u32 last_address) {
+    if (block_ranges.HasOverlap(boost::icl::discrete_interval<u32>::closed(start_address, last_address)))
+        return false;
+    // Keep the source-generation fence of InvalidateCacheRanges even when no
+    // installed native bytes or executor predictions need changing.
+    ++cache_generation;
+    return true;
+}
+
 void A32AddressSpace::ClearCache() {
     ++code_storage_generation;
     AddressSpace::ClearCache();

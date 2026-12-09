@@ -50,6 +50,11 @@ void BlockRangeInformation<ProgramCounterType>::AddRange(boost::icl::discrete_in
 }
 
 template<typename ProgramCounterType>
+bool BlockRangeInformation<ProgramCounterType>::HasOverlap(boost::icl::discrete_interval<ProgramCounterType> range) const {
+    return block_ranges.HasOverlap(range);
+}
+
+template<typename ProgramCounterType>
 void BlockRangeInformation<ProgramCounterType>::ClearCache() {
     block_ranges.Clear();
     // A full cache release must also return the hash table's bucket storage.

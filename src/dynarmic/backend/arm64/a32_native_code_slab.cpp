@@ -166,6 +166,9 @@ struct NativeCodeSlab::Impl : Backend::NativeCodeSlabLifetime<Impl, A32JitState,
     void halt_executor(A32JitState& state) {
         Atomic::Or(state.halt_reason, static_cast<u32>(HaltReason::CacheInvalidation));
     }
+    bool try_invalidate_empty_cache_range(u32 start_address, u32 last_address) {
+        return emitter->InvalidateEmptyCacheRange(start_address, last_address);
+    }
     void clear_executor_tables() {
         for (const auto& executor : executors)
             if (executor.table)
@@ -241,6 +244,8 @@ struct NativeCodeSlab::Impl : Backend::NativeCodeSlabLifetime<Impl, A32JitState,
         stats.recycled_descriptors = recycled_descriptors;
         stats.recycled_code_bytes = recycled_code_bytes;
         stats.full_generation_clears = full_generation_clears;
+        stats.empty_range_invalidations = empty_range_invalidations;
+        stats.avoided_executor_halts = avoided_executor_halts;
         return stats;
     }
     CodeRangeSnapshot GetCodeRanges(size_t maximum_ranges) const {

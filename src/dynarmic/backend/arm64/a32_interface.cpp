@@ -169,8 +169,9 @@ struct Jit::Impl final {
         PerformRequestedCacheInvalidation(static_cast<HaltReason>(Atomic::Load(&halt_reason)));
         if (!shared_slab)
             return NativeCodeImportOutcome::Unavailable;
+        const auto revision = shared_slab->compilation_revision();
         try {
-            const auto block = shared_slab->import_template(native_template, shared_slab->generation(), conf);
+            const auto block = shared_slab->import_template(native_template, shared_slab->generation(), conf, revision);
             if (!block.entrypoint)
                 return NativeCodeImportOutcome::Unavailable;
             return block.newly_emitted ? NativeCodeImportOutcome::Imported : NativeCodeImportOutcome::AlreadyPresent;
@@ -343,6 +344,9 @@ private:
     }
 
     NativeCodeSlab::BlockDescriptor GetSharedBlock(IR::LocationDescriptor descriptor, u64 generation) {
+        // Snapshot before suspending the memory lease: source validation and
+        // portable handoff must not adopt an invalidation that races the pause.
+        const auto revision = shared_slab->compilation_revision();
         const A32MemoryExecutionPause pause{conf};
         NativeCodeSlab::BlockDescriptor existing;
         if (shared_slab->find_block(descriptor.Value(), generation, existing)) {
@@ -352,13 +356,15 @@ private:
             return existing;
         }
         if (conf.enable_native_code_templates && shared_slab->space_remaining() >= 1024U * 1024U) {
+            // A mapping change may have no installed block to halt. Fence the
+            // callback's source validation as well as compilation below.
             auto* callbacks = GetA32RuntimeCallbacks(conf);
             if (auto native_template = callbacks->NativeCodeTemplateLookup(descriptor.Value())) {
                 NativeCodeSlab::BlockDescriptor imported;
                 bool import_failed = false;
                 try {
                     if (native_template->LocationDescriptor() == descriptor.Value())
-                        imported = shared_slab->import_template(*native_template, generation, conf);
+                        imported = shared_slab->import_template(*native_template, generation, conf, revision);
                 } catch (...) {
                     // An allocation failure during publication may leave a
                     // partial index. Retire this generation before resuming.
@@ -373,6 +379,10 @@ private:
                         shared_fast_dispatch->Publish(descriptor, reinterpret_cast<CodePtr>(const_cast<void*>(imported.entrypoint)));
                     return imported;
                 }
+                if (revision != shared_slab->compilation_revision()) {
+                    HaltExecution(HaltReason::CacheInvalidation);
+                    return {shared_slab->return_from_run_code(), 0, generation, false, {}};
+                }
             }
         }
         if (jit_interface->is_executing && GetA32RuntimeCallbacks(conf)->DeferCodeTranslation(descriptor.Value())) {
@@ -380,7 +390,6 @@ private:
             return {shared_slab->return_from_run_code(), 0, generation};
         }
         const auto started = std::chrono::steady_clock::now();
-        const auto revision = shared_slab->compilation_revision();
         auto* prepared = portable_provider ? portable_provider(portable_provider_arg, descriptor.Value(), generation) : nullptr;
         bool completed = false;
         const auto complete = [&](PortableIREmitOutcome outcome) {
@@ -427,8 +436,11 @@ private:
             shared_slab->request_cache_clear();
             if (!prepared) throw;
         }
-        if (!emitted.entrypoint)
+        if (!emitted.entrypoint) {
+            if (revision != shared_slab->compilation_revision())
+                HaltExecution(HaltReason::CacheInvalidation);
             return {shared_slab->return_from_run_code(), 0, generation};
+        }
         if (shared_fast_dispatch && active_generation != 0) shared_fast_dispatch->Publish(descriptor, reinterpret_cast<CodePtr>(const_cast<void*>(emitted.entrypoint)));
         return emitted;
     }

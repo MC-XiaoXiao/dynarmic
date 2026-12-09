@@ -30,6 +30,7 @@ public:
     CodePtr GetOrEmit(IR::LocationDescriptor descriptor, StackLayout& stack);
 
     tsl::robin_set<IR::LocationDescriptor> InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
+    bool InvalidateEmptyCacheRange(u32 start_address, u32 last_address);
     void ClearCache() override;
     using AddressSpace::EnableSegmentedCache;
     struct RetiredCodeStats { std::size_t descriptors; std::size_t code_bytes; };

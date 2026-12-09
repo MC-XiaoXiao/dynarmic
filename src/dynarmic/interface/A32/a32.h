@@ -48,6 +48,8 @@ public:
         std::uint64_t recycled_descriptors{};
         std::uint64_t recycled_code_bytes{};
         std::uint64_t full_generation_clears{};
+        std::uint64_t empty_range_invalidations{};
+        std::uint64_t avoided_executor_halts{};
     };
 
     struct BlockDescriptor {

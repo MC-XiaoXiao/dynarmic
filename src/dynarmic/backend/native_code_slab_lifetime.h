@@ -56,6 +56,8 @@ public:
     boost::icl::interval_set<u32> pending_ranges;
     bool initialized{};
     bool clear_pending{};
+    std::uint64_t empty_range_invalidations{};
+    std::uint64_t avoided_executor_halts{};
     GenerationTransitionKind pending_transition{GenerationTransitionKind::ClearAll};
     [[nodiscard]] std::uint64_t generation() const {
         std::unique_lock lock{mutex};
@@ -153,6 +155,18 @@ public:
         }
         publication_revision.fetch_add(1, std::memory_order_release);
         const auto last_address = InclusiveRangeEnd(start_address, length);
+        if (!clear_pending && pending_ranges.empty()) {
+            if constexpr (requires { self().try_invalidate_empty_cache_range(start_address, last_address); }) {
+                // Publication and exact range registration share this mutex.
+                // Even an empty intersection must retire in-flight source
+                // snapshots through the revision above before skipping halts.
+                if (self().try_invalidate_empty_cache_range(start_address, last_address)) {
+                    ++empty_range_invalidations;
+                    avoided_executor_halts += active_executions;
+                    return;
+                }
+            }
+        }
         pending_ranges.add(boost::icl::discrete_interval<u32>::closed(
             start_address, last_address));
         for (const auto& executor : executors) {

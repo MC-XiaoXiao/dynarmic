@@ -32,6 +32,7 @@ public:
     };
 
     void AddRange(boost::icl::discrete_interval<ProgramCounterType> range, IR::LocationDescriptor location);
+    [[nodiscard]] bool HasOverlap(boost::icl::discrete_interval<ProgramCounterType> range) const;
     void ClearCache();
     tsl::robin_set<IR::LocationDescriptor> InvalidateRanges(const boost::icl::interval_set<ProgramCounterType>& ranges);
     std::vector<IR::LocationDescriptor> InvalidateAll();
@@ -236,6 +237,12 @@ private:
             if (node->lower <= last && first <= node->upper) found.insert(node->location);
             if (node->lower <= last) Overlaps(node->right.get(), first, last, found);
         }
+        static bool HasOverlap(const Node* node, ProgramCounterType first, ProgramCounterType last) {
+            if (!node || node->maximum < first) return false;
+            if (node->lower <= last && first <= node->upper) return true;
+            return HasOverlap(node->left.get(), first, last) ||
+                (node->lower <= last && HasOverlap(node->right.get(), first, last));
+        }
         // Filtering can remove many levels at once. Join with a pivot rather
         // than treating that arbitrary height change as a single deletion.
         static Link JoinWithPivot(Link left, Link pivot, Link right) {
@@ -358,6 +365,18 @@ private:
                     if (entry.lower <= last && first <= entry.upper) found.insert(entry.location);
                 }
             }
+        }
+        bool HasOverlap(Interval range) const {
+            if (boost::icl::is_empty(range)) return false;
+            const auto first = boost::icl::first(range);
+            const auto last = boost::icl::last(range);
+            if (HasOverlap(root.get(), first, last)) return true;
+            for (auto page = pages.lower_bound(first >> page_bits);
+                 page != pages.end() && page->first <= (last >> page_bits); ++page) {
+                for (const auto& entry : page->second.entries)
+                    if (entry.lower <= last && first <= entry.upper) return true;
+            }
+            return false;
         }
         void RemoveLocations(const tsl::robin_set<IR::LocationDescriptor>& retired) {
             root = Filter(std::move(root), retired);
