@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 
+#include "dynarmic/backend/arm64/a32_native_code_persistence.h"
 #include "dynarmic/backend/arm64/emit_arm64.h"
 #include "dynarmic/frontend/A32/a32_location_descriptor.h"
 #include "dynarmic/interface/A32/config.h"
@@ -64,6 +65,20 @@ public:
         if (code_bytes)
             std::memcpy(storage.get() + RelocationBytes(), emitted.entry_point, code_bytes);
     }
+    // The codec is little endian and validates the resulting immutable views.
+    // Decode directly into their final allocation, without a relocation vector.
+    A32NativeTemplatePayload(std::span<const u8> code, std::span<const u8> relocations)
+        : code_bytes{code.size()}, relocation_count{relocations.size() / sizeof(Relocation)},
+          storage{AllocationBytes() ? new std::byte[AllocationBytes()] : nullptr} {
+        static_assert(sizeof(Relocation) == 12 && sizeof(LinkTarget) == 4);
+        static_assert(offsetof(Relocation, target) == 4 && offsetof(Relocation, block_offset) == 8);
+        ASSERT(relocations.size() == RelocationBytes() && code.size() % sizeof(u32) == 0);
+        if (!relocations.empty())
+            std::memcpy(storage.get(), relocations.data(), relocations.size());
+        if (!code.empty())
+            std::memcpy(storage.get() + RelocationBytes(), code.data(), code.size());
+    }
+    A32NativeTemplatePayload(A32NativeTemplatePayload&&) noexcept = default;
     size_t CodeSize() const noexcept { return code_bytes; }
     size_t AllocationBytes() const noexcept { return RelocationBytes() + code_bytes; }
     std::span<const Relocation> Relocations() const noexcept {
@@ -76,21 +91,29 @@ public:
     }
 private:
     size_t RelocationBytes() const noexcept { return relocation_count * sizeof(Relocation); }
-    const size_t code_bytes;
-    const size_t relocation_count;
-    const std::unique_ptr<std::byte[]> storage;
+    size_t code_bytes;
+    size_t relocation_count;
+    std::unique_ptr<std::byte[]> storage;
 };
 
 class A32NativeCodeTemplate final : public A32::NativeCodeTemplate {
 public:
     A32NativeCodeTemplate(const A32::UserConfig& conf, const IR::Block& block,
-                         EmittedBlockInfo& emitted)
+                         EmittedBlockInfo& emitted, bool persistent_safe = false)
         : configuration{NativeTemplateConfiguration(conf)}, baseline{conf.fast_compilation}, location{block.Location()},
           end_location{block.EndLocation()}, hot_size{emitted.hot_size},
-          payload{emitted}, block_relocations{ShareRelocations(emitted)} {
+          payload{emitted}, block_relocations{ShareRelocations(emitted)}, persistent_safe{persistent_safe} {
         // Own only immutable import inputs, never a producer mapping pointer,
         // fastmem patches, placement offsets or empty relocation-map objects.
     }
+
+    A32NativeCodeTemplate(decltype(NativeTemplateConfiguration(std::declval<A32::UserConfig>())) configuration,
+                         bool baseline, IR::LocationDescriptor location, IR::LocationDescriptor end_location,
+                         u32 hot_size, A32NativeTemplatePayload payload,
+                         std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap> block_relocations)
+        : configuration{std::move(configuration)}, baseline{baseline}, location{location},
+          end_location{end_location}, hot_size{hot_size}, payload{std::move(payload)},
+          block_relocations{std::move(block_relocations)}, persistent_safe{true} {}
 
     bool IsBaseline() const noexcept override { return baseline; }
     u64 LocationDescriptor() const noexcept override { return location.Value(); }
@@ -114,7 +137,7 @@ public:
             configuration == NativeTemplateConfiguration(conf);
     }
     static bool Eligible(const A32::UserConfig& conf, const IR::Block& block,
-                         const EmittedBlockInfo& emitted) {
+                         const EmittedBlockInfo& emitted, bool* persistent_safe = nullptr) {
         if (A32::LocationDescriptor{block.EndLocation()}.PC() <= A32::LocationDescriptor{block.Location()}.PC())
             return false;
         if (!conf.enable_native_code_templates || !NativeTemplateRuntimeIsLinked(conf) ||
@@ -122,9 +145,16 @@ public:
             return false;
         // Coprocessors and host-call IR can embed caller-specific function or
         // data pointers outside the existing relocation stream.
-        return std::none_of(block.begin(), block.end(), [](const IR::Inst& inst) {
-            return inst.IsCoprocessorInstruction() || inst.GetOpcode() == IR::Opcode::CallHostFunction;
-        });
+        bool safe = true;
+        const auto capabilities = PersistentA32HostCapabilities();
+        for (const auto& inst : block) {
+            if (inst.IsCoprocessorInstruction() || inst.GetOpcode() == IR::Opcode::CallHostFunction)
+                return false;
+            safe &= PersistentA32Opcode(inst.GetOpcode(), capabilities);
+        }
+        if (persistent_safe)
+            *persistent_safe = safe;
+        return true;
     }
 
 private:
@@ -153,6 +183,7 @@ public:
     const u32 hot_size;
     const A32NativeTemplatePayload payload;
     const std::shared_ptr<const EmittedBlockInfo::BlockRelocationMap> block_relocations;
+    const bool persistent_safe;
 };
 
 }  // namespace Dynarmic::Backend::Arm64

@@ -654,9 +654,10 @@ std::shared_ptr<const A32::NativeCodeTemplate> A32AddressSpace::BuildTemplate(IR
                           *reg_alloc_storage,
                           std::move(emission_relocations));
     SCOPE_EXIT { RecycleEmissionRelocations(info.relocations); };
-    if (!A32NativeCodeTemplate::Eligible(source, block, info))
+    bool persistent_safe = false;
+    if (!A32NativeCodeTemplate::Eligible(source, block, info, &persistent_safe))
         return {};
-    return std::make_shared<const A32NativeCodeTemplate>(source, block, info);
+    return std::make_shared<const A32NativeCodeTemplate>(source, block, info, persistent_safe);
 }
 
 CodePtr A32AddressSpace::PublishEntry(IR::LocationDescriptor location, CodePtr body) {
@@ -687,10 +688,11 @@ bool A32AddressSpace::IsBaseline(IR::LocationDescriptor location) const {
 }
 
 void A32AddressSpace::CaptureEmittedBlock(const IR::Block& block, EmittedBlockInfo& info) {
-    if (emission_source && A32NativeCodeTemplate::Eligible(*emission_source, block, info) &&
+    bool persistent_safe = false;
+    if (emission_source && A32NativeCodeTemplate::Eligible(*emission_source, block, info, &persistent_safe) &&
         NativeTemplateConfiguration(*emission_source) == NativeTemplateConfiguration(conf)) {
         try {
-            emitted_template = std::make_shared<const A32NativeCodeTemplate>(*emission_source, block, info);
+            emitted_template = std::make_shared<const A32NativeCodeTemplate>(*emission_source, block, info, persistent_safe);
         } catch (...) {
             // Capturing an optional template must not fail ordinary emission.
             emitted_template.reset();
