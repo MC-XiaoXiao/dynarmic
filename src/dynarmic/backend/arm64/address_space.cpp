@@ -37,9 +37,6 @@ AddressSpace::AddressSpace(size_t code_cache_size)
         , mem(code_cache_size)
         , code(mem.ptr(), mem.ptr())
         , fastmem_manager(exception_handler) {
-    // Mixed descriptor bits keep this large metadata index compact without
-    // clustering aligned guest addresses in the power-of-two bucket table.
-    block_descriptors.max_load_factor(0.8f);
     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
 
     exception_handler.Register(mem, code_cache_size);
@@ -166,7 +163,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
         // Unlink before removal because InvalidateBasicBlocks can be called within a fastmem callback,
         // and the currently executing block may have references to itself which need to be unlinked.
         RelinkReferences(iter->second.head, nullptr);
-        iter.value().entry_offset = invalid_block_reference;
+        iter->second.entry_offset = invalid_block_reference;
         if (iter->second.head == invalid_block_reference)
             block_descriptors.erase(iter);
     }
@@ -235,7 +232,7 @@ void AddressSpace::RetireCodeIndex(
     // Remove sources before destroying their immutable relocation buffers.
     // Incoming references from surviving segments remain available for relinking.
     for (auto it = block_descriptors.begin(); it != block_descriptors.end();) {
-        auto* link = &it.value().head;
+        auto* link = &it->second.head;
         while (*link != invalid_block_reference) {
             auto& source = block_references[*link];
             if (source.entry_point >= retired.begin && source.entry_point < retired.end) {
@@ -247,17 +244,20 @@ void AddressSpace::RetireCodeIndex(
                 link = &source.next;
             }
         }
-        if (it->second.head == invalid_block_reference && it->second.entry_offset == invalid_block_reference)
-            it = block_descriptors.erase(it);
-        else
+        if (it->second.head == invalid_block_reference && it->second.entry_offset == invalid_block_reference) {
+            // Grouped-table erasure leaves all other iterators in place.
+            const auto erased = it++;
+            block_descriptors.erase(erased);
+        } else {
             ++it;
+        }
     }
     for (auto location : locations) {
         const auto iter = block_descriptors.find(location);
         if (iter == block_descriptors.end())
             continue;
         RelinkReferences(iter->second.head, nullptr);
-        iter.value().entry_offset = invalid_block_reference;
+        iter->second.entry_offset = invalid_block_reference;
         if (iter->second.head == invalid_block_reference)
             block_descriptors.erase(iter);
     }
@@ -470,7 +470,7 @@ void AddressSpace::Link(const EmittedBlockInfo& block_info, std::span<const Relo
 
     for (const auto& [target_descriptor, sites] : block_info.BlockRelocations()) {
         const std::span list{sites.data(), sites.size()};
-        auto& target = block_descriptors.try_emplace(target_descriptor).first.value();
+        auto& target = block_descriptors.try_emplace(target_descriptor).first->second;
         auto& head = target.head;
         if (free_block_reference == invalid_block_reference) {
             const auto index = static_cast<u32>(block_references.size());

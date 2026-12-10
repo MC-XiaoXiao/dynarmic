@@ -13,6 +13,7 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include <boost/container/vector.hpp>
+#include <mcl/container/ihmap.hpp>
 #include <mcl/hash/xmrx.hpp>
 #include <mcl/stdint.hpp>
 #include <oaknut/code_block.hpp>
@@ -171,7 +172,7 @@ protected:
     };
     // Published entries and incoming heads share a lookup. Invalidation clears
     // only entry: incoming sources survive until their physical segment retires.
-    tsl::robin_map<IR::LocationDescriptor, DescriptorInfo, DescriptorHash> block_descriptors;
+    mcl::ihmap<IR::LocationDescriptor, DescriptorInfo, DescriptorHash> block_descriptors;
     std::vector<BlockReference> block_references;
     u32 free_block_reference = invalid_block_reference;
 
