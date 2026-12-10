@@ -617,14 +617,12 @@ void EmitIR<IR::Opcode::A32BXWritePC>(oaknut::CodeGenerator& code, EmitContext& 
     } else {
         auto Wpc = ctx.reg_alloc.ReadW(args[0]);
         RegAlloc::Realize(Wpc);
-        ctx.reg_alloc.SpillFlags();
-
-        code.ANDS(Wscratch0, Wpc, 1);
-        code.MOV(Wscratch1, 3);
-        code.CSEL(Wscratch1, Wscratch0, Wscratch1, NE);
-        code.BIC(Wscratch1, Wpc, Wscratch1);
+        // ARM targets clear both low bits; Thumb targets keep bit 1.
+        code.MOV(Wscratch1, 0xFFFFFFFC);
+        code.BFI(Wscratch1, Wpc, 1, 1);
+        code.AND(Wscratch1, Wpc, Wscratch1);
         code.MOV(Wscratch0, upper_without_t);
-        code.CINC(Wscratch0, Wscratch0, NE);
+        code.BFXIL(Wscratch0, Wpc, 0, 1);
         code.STP(Wscratch1, Wscratch0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
     }
 }
