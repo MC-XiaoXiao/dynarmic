@@ -688,13 +688,32 @@ void Inst::SetArg(size_t index, Value value) {
     args[index] = value;
 }
 
+void Inst::ResolveIdentityArguments() {
+    const size_t num_args = NumArgs();
+    for (size_t i = 0; i < num_args; ++i) {
+        Value resolved = args[i];
+        if (!resolved.IsIdentity())
+            continue;
+        // Identity has one operand. Keep the nodes alive while resolving the
+        // chain, then retain SetArg's type checks and complete use accounting.
+        do {
+            resolved = resolved.GetInst()->args[0];
+        } while (resolved.IsIdentity());
+        SetArg(i, resolved);
+    }
+}
+
 void Inst::Invalidate() {
     ClearArgs();
     op = Opcode::Void;
 }
 
 void Inst::ClearArgs() {
-    for (auto& value : args) {
+    // Unused slots are initialized empty, and SetArg cannot populate them.
+    // Clear the old opcode's operands before Invalidate/ReplaceUsesWith changes it.
+    const size_t num_args = NumArgs();
+    for (size_t i = 0; i < num_args; ++i) {
+        auto& value = args[i];
         if (!value.IsImmediate()) {
             UndoUse(value);
         }

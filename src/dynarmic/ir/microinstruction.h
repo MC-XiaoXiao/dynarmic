@@ -140,6 +140,8 @@ public:
     /// Borrow an argument without copying it; the reference is owned by this instruction.
     const Value& GetArgRef(size_t index) const;
     void SetArg(size_t index, Value value);
+    /// Replace identity-chain operands with their final values.
+    void ResolveIdentityArguments();
 
     void Invalidate();
     void ClearArgs();
